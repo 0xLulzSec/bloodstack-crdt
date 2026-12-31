@@ -50,4 +50,42 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     if received is .Ok(state) { note_a.merge(state) }
     std.sys.Stdio.write_out("note: ${note_a.text()}\n")?
     std.sys.Stdio.write_out("note json: ${note_a.to_json()}\n")?
+
+    // MV-Register: concurrent writes are both retained.
+    let title_mv_a = MVRegister.new("phone")
+    title_mv_a.set("Draft")
+    let title_mv_b = title_mv_a.with_replica("laptop")
+    title_mv_a.set("Final A")
+    title_mv_b.set("Final B")
+    title_mv_a.merge(title_mv_b)
+    std.sys.Stdio.write_out("mv title candidates: ${std.text.join(title_mv_a.values(), ", ")}\n")?
+
+    // Tombstone GC: only below the frontier every member acked.
+    let ack_phone = cart_a.frontier()
+    let ack_laptop = cart_b.frontier()
+    let compacted = cart_a.gc_acknowledged([ack_phone, ack_laptop])
+    std.sys.Stdio.write_out("cart gc compacted: ${compacted}, cart: ${std.text.join(cart_a.values(), ", ")}\n")?
+
+    // Delta sync: ship only what the peer has not acked, plus
+    // tombstones. Applying the delta equals merging whole state.
+    let shelf_a = ORSet.new("phone")
+    shelf_a.add_many(["apple", "pear", "plum"])
+    let shelf_b = shelf_a.with_replica("laptop")
+    let shelf_acked = shelf_a.frontier()
+    shelf_a.remove("pear")
+    shelf_a.add("fig")
+    let shelf_delta = shelf_a.delta_since(shelf_acked)
+    shelf_b.apply_delta(shelf_delta)
+    std.sys.Stdio.write_out("shelf via delta (${shelf_delta.add_count()} adds, ${shelf_delta.tombstone_count()} tombstones): ${std.text.join(shelf_b.values(), ", ")}\n")?
+
+    // Membership: leases + an ack round produce the stable frontier
+    // that gates tombstone GC.
+    let view = Membership.new()
+    let _ = view.join("phone", 100, 300)
+    let _ = view.join("laptop", 100, 300)
+    let _ = view.begin_ack_round()
+    view.ack("phone", shelf_a.frontier(), 110)
+    std.sys.Stdio.write_out("gc before laptop acks: ${shelf_a.gc(view.stable_frontier(110))}\n")?
+    view.ack("laptop", shelf_b.frontier(), 110)
+    std.sys.Stdio.write_out("gc after both ack: ${shelf_a.gc(view.stable_frontier(110))}, shelf: ${std.text.join(shelf_a.values(), ", ")}\n")?
 }

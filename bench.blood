@@ -1,0 +1,215 @@
+namespace bloodstack_crdt
+
+// Benchmarks at 10k / 100k entries: merge, delta cut, delta apply.
+// Run: blood bench -k crdt --samples 3
+// Setup (building the states) runs once per benchmark call, outside
+// the step loop; each step duplicates the receiver before merging,
+// so merge/apply numbers include one state copy -- the same copy a
+// merged() call makes. Delta-cut numbers are the pure filter.
+
+fn bench_values(start: u64, count: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        out.push("v${start + i}")
+        i = i + 1
+    }
+    out
+}
+
+fn bench_or(replica: str, start: u64, count: u64) -> ORSet {
+    let s = ORSet.new(replica)
+    s.add_many(bench_values(start, count))
+    s
+}
+
+fn bench_text(count: u64) -> str {
+    let chunk = ""
+    let i: u64 = 0
+    loop {
+        if i >= 1024 { break }
+        chunk.push("x")
+        i = i + 1
+    }
+    let out = ""
+    let remaining = count
+    loop {
+        if remaining < 1024 { break }
+        out.push(chunk)
+        remaining = remaining - 1024
+    }
+    let tail = ""
+    let j: u64 = 0
+    loop {
+        if j >= remaining { break }
+        tail.push("x")
+        j = j + 1
+    }
+    out.push(tail)
+    out
+}
+
+fn bench_rga(replica: str, count: u64) -> RgaText {
+    let t = RgaText.new(replica)
+    let remaining = count
+    loop {
+        if remaining == 0 { break }
+        let chunk = if remaining > 50000 { 50000 } else { remaining }
+        t.append(bench_text(chunk))
+        remaining = remaining - chunk
+    }
+    t
+}
+
+fn bench_frontier(replica: str, seq: u64) -> Frontier {
+    let f = Frontier.new()
+    f.observe(replica, seq)
+    f
+}
+
+pub fn bench_crdt_or_merge_10k(mut b: std.perf.Bencher) -> u64 {
+    let left = bench_or("a", 0, 5000)
+    let right = bench_or("b", 5000, 5000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + left.merged(right).add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_or_merge_100k(mut b: std.perf.Bencher) -> u64 {
+    let left = bench_or("a", 0, 50000)
+    let right = bench_or("b", 50000, 50000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + left.merged(right).add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_or_delta_cut_10k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_or("a", 0, 10000)
+    let acked = bench_frontier("a", 9000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + sender.delta_since(acked).add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_or_delta_cut_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_or("a", 0, 100000)
+    let acked = bench_frontier("a", 90000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + sender.delta_since(acked).add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_or_delta_apply_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_or("a", 0, 100000)
+    let peer = bench_or("a", 0, 90000)
+    let delta = sender.delta_since(bench_frontier("a", 90000))
+    let acc: u64 = 0
+    while b.step() {
+        let receiver = peer.duplicate()
+        receiver.apply_delta(delta)
+        acc = acc + receiver.add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_rga_merge_10k(mut b: std.perf.Bencher) -> u64 {
+    let left = bench_rga("a", 5000)
+    let right = bench_rga("b", 5000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + left.merged(right).node_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_rga_merge_100k(mut b: std.perf.Bencher) -> u64 {
+    let left = bench_rga("a", 50000)
+    let right = bench_rga("b", 50000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + left.merged(right).node_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_rga_delta_cut_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_rga("a", 100000)
+    let acked = bench_frontier("a", 90000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + sender.delta_since(acked).node_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_rga_delta_apply_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_rga("a", 100000)
+    let peer = bench_rga("a", 90000)
+    let delta = sender.delta_since(bench_frontier("a", 90000))
+    let acc: u64 = 0
+    while b.step() {
+        let receiver = peer.duplicate()
+        receiver.apply_delta(delta)
+        acc = acc + receiver.node_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_rga_text_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_rga("a", 100000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + sender.text().len()
+    }
+    acc
+}
+
+pub fn bench_crdt_membership_stable_frontier_1k(mut b: std.perf.Bencher) -> u64 {
+    let m = Membership.new()
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        let _ = m.join("m${i}", 0, 1000)
+        i = i + 1
+    }
+    let _ = m.begin_ack_round()
+    let j: u64 = 0
+    loop {
+        if j >= 1000 { break }
+        m.ack("m${j}", bench_frontier("x", 5), 1)
+        j = j + 1
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + m.stable_frontier(1).get("x")
+    }
+    acc
+}
+
+pub fn bench_crdt_or_duplicate_100k(mut b: std.perf.Bencher) -> u64 {
+    let sender = bench_or("a", 0, 100000)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + sender.duplicate().add_count()
+    }
+    acc
+}
+
+pub fn bench_crdt_or_add_many_100k(mut b: std.perf.Bencher) -> u64 {
+    let values = bench_values(0, 100000)
+    let acc: u64 = 0
+    while b.step() {
+        let s = ORSet.new("a")
+        acc = acc + s.add_many(values)
+    }
+    acc
+}

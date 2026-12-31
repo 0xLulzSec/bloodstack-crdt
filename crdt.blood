@@ -12,6 +12,10 @@ namespace bloodstack_crdt
 // lifetime of a replica. Two live writers sharing one replica id can
 // mint colliding dots and lose updates, exactly as in every CRDT.
 //
+// Delta sync (delta_since / delta_since_state / apply_delta) and a
+// membership/lease ack-frontier protocol (Membership) sit on top of
+// the state merge; see those sections at the end of this file.
+//
 // Hardening (audit P1-1..P1-3, P2-1/P2-2): replica ids are validated
 // (1..=128 bytes, no control characters), identity sequences are
 // checked -- never saturated or reused -- ingress JSON and values are
@@ -76,6 +80,111 @@ pub fn is_valid_replica_id(id: str) -> bool {
 fn valid_value(v: str) -> bool { v.len() <= max_value_len() }
 fn json_too_large(json: str) -> bool { json.len() > max_json_len() }
 
+/// Gate for try_to_json: the encoded form must itself pass the
+/// ingress size cap, or from_json would reject what try_to_json
+/// emitted (merged state can exceed the caps one ingress state
+/// could not: entry counts and total bytes both grow under merge).
+fn checked_json(json: str) -> Result<str, str> {
+    if json_too_large(json) { return .Err("state JSON too large to round-trip") }
+    .Ok(json.clone())
+}
+
+/// Upper bound on the JSON encoding of a string, quotes included:
+/// control characters expand to \uXXXX (6 bytes), quote/backslash
+/// to 2, everything else to its UTF-8 length. try_to_json uses
+/// this to refuse oversized state *before* encoding it: encoding
+/// first and checking the length after (checked_json alone) would
+/// allocate the whole oversized string -- merged state can hold
+/// 100k values of 64 KiB -- just to reject it.
+fn json_escaped_len(value: str) -> u64 {
+    let total: u64 = 2
+    for c in value.chars() {
+        let scalar: u32 = c
+        if scalar == 34 || scalar == 92 {
+            total = saturating_add_u64(total, 2)
+        } else if scalar < 32 {
+            total = saturating_add_u64(total, 6)
+        } else if scalar < 128 {
+            total = saturating_add_u64(total, 1)
+        } else if scalar < 2048 {
+            total = saturating_add_u64(total, 2)
+        } else if scalar < 65536 {
+            total = saturating_add_u64(total, 3)
+        } else {
+            total = saturating_add_u64(total, 4)
+        }
+        if total > max_json_len() { return total }
+    }
+    total
+}
+
+fn digits_u64(n: u64) -> u64 {
+    let digits: u64 = 1
+    let rest = n
+    loop {
+        if rest < 10 { break }
+        rest = rest / 10
+        digits = digits + 1
+    }
+    digits
+}
+
+/// True when the running estimate already proves the encoded form
+/// exceeds max_json_len, so try_to_json can refuse without
+/// encoding (or cloning/normalizing) the oversized state.
+fn estimate_too_large(total: u64) -> bool { total > max_json_len() }
+
+fn counts_json_estimate(entries: Vec<CountEntry>, total: u64) -> u64 {
+    let out = total
+    for e in entries {
+        // {"replica":...,"value":...} plus a separator comma.
+        out = saturating_add_u64(out, 23)
+        out = saturating_add_u64(out, json_escaped_len(e.replica))
+        out = saturating_add_u64(out, digits_u64(e.value))
+        if estimate_too_large(out) { return out }
+    }
+    out
+}
+
+fn ranges_json_estimate(ranges: Vec<DotRange>, total: u64) -> u64 {
+    let out = total
+    for r in ranges {
+        // {"replica":...,"lo":...,"hi":...} plus a comma.
+        out = saturating_add_u64(out, 26)
+        out = saturating_add_u64(out, json_escaped_len(r.replica))
+        out = saturating_add_u64(out, digits_u64(r.lo))
+        out = saturating_add_u64(out, digits_u64(r.hi))
+        if estimate_too_large(out) { return out }
+    }
+    out
+}
+
+fn or_entries_json_estimate(entries: Vec<OrEntry>, total: u64) -> u64 {
+    let out = total
+    for e in entries {
+        // {"value":...,"replica":...,"seq":...} plus a comma.
+        out = saturating_add_u64(out, 30)
+        out = saturating_add_u64(out, json_escaped_len(e.value))
+        if estimate_too_large(out) { return out }
+        out = saturating_add_u64(out, json_escaped_len(e.replica))
+        out = saturating_add_u64(out, digits_u64(e.seq))
+        if estimate_too_large(out) { return out }
+    }
+    out
+}
+
+fn dots_json_estimate(dots: Vec<Dot>, total: u64) -> u64 {
+    let out = total
+    for d in dots {
+        // {"replica":...,"seq":...} plus a comma.
+        out = saturating_add_u64(out, 21)
+        out = saturating_add_u64(out, json_escaped_len(d.replica))
+        out = saturating_add_u64(out, digits_u64(d.seq))
+        if estimate_too_large(out) { return out }
+    }
+    out
+}
+
 fn dot_key(replica: str, seq: u64) -> str {
     "${replica.len()}:${replica}:${seq}"
 }
@@ -125,12 +234,35 @@ fn normalize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
     out
 }
 
+/// Linear merge of two canonical count lists (sorted, one entry per
+/// replica, no zeros -- the invariant every constructor maintains).
+/// Per-replica maximum; O(|a| + |b|), no sort.
 fn merge_counts(a: Vec<CountEntry>, b: Vec<CountEntry>) -> Vec<CountEntry> {
-    let both = copy_counts(a)
-    for e in b {
-        both.push(CountEntry { replica: e.replica.clone(), value: e.value })
+    let out = Vec.new<CountEntry>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        if j >= b.len() || (i < a.len() && a[i].replica < b[j].replica) {
+            if a[i].value > 0 {
+                out.push(CountEntry { replica: a[i].replica.clone(), value: a[i].value })
+            }
+            i = i + 1
+        } else if i >= a.len() || b[j].replica < a[i].replica {
+            if b[j].value > 0 {
+                out.push(CountEntry { replica: b[j].replica.clone(), value: b[j].value })
+            }
+            j = j + 1
+        } else {
+            let top = max_u64(a[i].value, b[j].value)
+            if top > 0 {
+                out.push(CountEntry { replica: a[i].replica.clone(), value: top })
+            }
+            i = i + 1
+            j = j + 1
+        }
     }
-    normalize_counts(both)
+    out
 }
 
 fn counts_value(entries: Vec<CountEntry>) -> u64 {
@@ -139,41 +271,77 @@ fn counts_value(entries: Vec<CountEntry>) -> u64 {
     total
 }
 
+/// Slot lookup over canonical entries (sorted by replica, one per
+/// replica): binary search, so delta_since over many replicas and
+/// many entries stays O(n log r), not O(n * r).
+/// First index whose replica is >= `replica` in canonical entries.
+fn counts_lower_bound(entries: Vec<CountEntry>, replica: str) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].replica < replica {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 fn counts_for(entries: Vec<CountEntry>, replica: str) -> u64 {
-    for e in entries {
-        if e.replica == replica { return e.value }
+    let idx = counts_lower_bound(entries, replica)
+    if idx < entries.len() && entries[idx].replica == replica {
+        return entries[idx].value
     }
     0
 }
 
-fn bump_count(entries: Vec<CountEntry>, replica: str, by: u64) -> Vec<CountEntry> {
-    let next = copy_counts(entries)
-    next.push(CountEntry {
-        replica: replica.clone(),
-        value: saturating_add_u64(counts_for(entries, replica), by),
-    })
-    normalize_counts(next)
+/// True when every slot in `b` is already dominated by `a`: merging
+/// b into a (or replaying the same delta) changes nothing, so the
+/// merge can skip cloning the whole state. O(|b| log |a|), no
+/// allocation -- replayed deltas stay cheap at any state size.
+fn counts_dominates(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
+    for e in b {
+        if e.value > counts_for(a, e.replica) { return false }
+    }
+    true
 }
 
 /// Checked bump: Err (state untouched by caller) on invalid replica
 /// or when the slot would overflow u64 -- never saturate silently.
-fn try_bump_count(entries: Vec<CountEntry>, replica: str, by: u64) -> Result<Vec<CountEntry>, str> {
+/// Bump one slot in place; Ok carries the new slot value. On Err
+/// the entries are unchanged (validation precedes mutation).
+fn try_bump_count(mut entries: Vec<CountEntry>, replica: str, by: u64) -> Result<u64, str> {
     if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
-    let current = counts_for(entries, replica)
-    if by > std.u64.MAX - current { return .Err("counter slot overflow; rotate replica incarnation") }
-    let next = copy_counts(entries)
-    next.push(CountEntry { replica: replica.clone(), value: current + by })
-    .Ok(normalize_counts(next))
+    // Canonical entries stay canonical with a binary-search update:
+    // copying and re-sorting every slot per increment made a
+    // counter with many replicas quadratic-log per write.
+    let idx = counts_lower_bound(entries, replica)
+    if idx < entries.len() && entries[idx].replica == replica {
+        if by > std.u64.MAX - entries[idx].value {
+            return .Err("counter slot overflow; rotate replica incarnation")
+        }
+        entries[idx].value = entries[idx].value + by
+        return .Ok(entries[idx].value)
+    }
+    if by == 0 { return .Ok(0) }
+    let inserted = try entries.insert(idx, CountEntry { replica: replica.clone(), value: by })
+    if inserted is .Err(_) { return .Err("counter slot insert failed") }
+    .Ok(by)
 }
 
+/// Linear equality over canonical entries (sorted, one per
+/// replica, no zeros -- every constructor, merge, bump, observe,
+/// and decode maintains it). Normalizing here re-sorted both
+/// sides on every equals() call.
 fn counts_equal(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
-    let left = normalize_counts(a)
-    let right = normalize_counts(b)
-    if left.len() != right.len() { return false }
+    if a.len() != b.len() { return false }
     let i: u64 = 0
     loop {
-        if i >= left.len() { break }
-        if left[i].replica != right[i].replica || left[i].value != right[i].value {
+        if i >= a.len() { break }
+        if a[i].replica != b[i].replica || a[i].value != b[i].value {
             return false
         }
         i = i + 1
@@ -185,6 +353,21 @@ fn counts_valid(entries: Vec<CountEntry>) -> bool {
     if entries.len() > max_entries() { return false }
     for e in entries {
         if !is_valid_replica_id(e.replica) { return false }
+    }
+    true
+}
+
+/// Frontier/ack entries: as counts_valid, plus value != u64::MAX.
+/// A counter slot may legitimately reach MAX, but an ack claiming
+/// MAX dominates every tombstone that will ever exist, so GC gated
+/// on it compacts unconditionally; MAX is the exhaustion sentinel
+/// here too. This is bounded validation only -- a lying ack below
+/// MAX is indistinguishable from a true one without authentication
+/// (see the signed envelope / ack_signed).
+fn frontier_entries_valid(entries: Vec<CountEntry>) -> bool {
+    if !counts_valid(entries) { return false }
+    for e in entries {
+        if e.value == std.u64.MAX { return false }
     }
     true
 }
@@ -205,15 +388,24 @@ pub struct Frontier {
 
 pub fn Frontier.new() -> Frontier { Frontier { entries: Vec.new<CountEntry>() } }
 
+pub fn Frontier.duplicate(f: Frontier) -> Frontier {
+    Frontier { entries: copy_counts(f.entries) }
+}
+
 /// Record that `replica` has been observed/acked through `seq`.
 /// Returns false for an invalid replica id.
 pub fn Frontier.observe(mut f: Frontier, replica: str, seq: u64) -> bool {
     if !is_valid_replica_id(replica) { return false }
     if seq == 0 { return true }
-    let next = copy_counts(f.entries)
-    next.push(CountEntry { replica: replica.clone(), value: seq })
-    f.entries = normalize_counts(next)
-    true
+    // Binary-search update over canonical entries, as in
+    // try_bump_count: observe-per-ack must not re-sort the frontier.
+    let idx = counts_lower_bound(f.entries, replica)
+    if idx < f.entries.len() && f.entries[idx].replica == replica {
+        if seq > f.entries[idx].value { f.entries[idx].value = seq }
+        return true
+    }
+    let inserted = try f.entries.insert(idx, CountEntry { replica: replica.clone(), value: seq })
+    inserted is .Ok(_)
 }
 
 pub fn Frontier.get(f: Frontier, replica: str) -> u64 {
@@ -227,6 +419,7 @@ pub fn Frontier.dominates(f: Frontier, replica: str, seq: u64) -> bool {
 }
 
 pub fn Frontier.merge(mut f: Frontier, other: Frontier) {
+    if counts_dominates(f.entries, other.entries) { return }
     f.entries = merge_counts(f.entries, other.entries)
 }
 
@@ -241,7 +434,21 @@ pub fn Frontier.equals(f: Frontier, other: Frontier) -> bool {
 }
 
 pub fn Frontier.is_empty(f: Frontier) -> bool {
-    normalize_counts(f.entries).is_empty()
+    // Canonical entries hold no zeros, so raw emptiness is exact.
+    f.entries.is_empty()
+}
+
+pub fn Frontier.entry_count(f: Frontier) -> u64 {
+    f.entries.len()
+}
+
+/// True when this frontier dominates every entry of `other`: a peer
+/// acking `f` needs no delta for anything `other` covers.
+pub fn Frontier.covers(f: Frontier, other: Frontier) -> bool {
+    for e in other.entries {
+        if f.get(e.replica) < e.value { return false }
+    }
+    true
 }
 
 /// Per-replica minimum across ack frontiers: the frontier every
@@ -249,26 +456,57 @@ pub fn Frontier.is_empty(f: Frontier) -> bool {
 /// with no acks is a no-op. A replica missing from any ack drops out.
 pub fn Frontier.minimum(frontiers: Vec<Frontier>) -> Frontier {
     if frontiers.is_empty() { return Frontier.new() }
-    let acc = normalize_counts(frontiers[0].entries)
-    let i: u64 = 1
-    loop {
-        if i >= frontiers.len() { break }
-        let next = Vec.new<CountEntry>()
-        for e in acc {
-            let other = counts_for(frontiers[i].entries, e.replica)
-            let low = if e.value < other { e.value } else { other }
-            if low > 0 {
-                next.push(CountEntry { replica: e.replica.clone(), value: low })
+    // One pass with a map: per replica keep the lowest ack and how
+    // many frontiers acked it at all. A replica acked by fewer than
+    // every frontier drops out. O(total entries).
+    let low = std.Map.new<str, u64>()
+    let seen = std.Map.new<str, u64>()
+    for f in frontiers {
+        for e in f.entries {
+            let prior = match low.lookup(e.replica.clone()) {
+                .Some(v) => v,
+                .None => e.value,
+            }
+            low.insert(e.replica.clone(), if e.value < prior { e.value } else { prior })
+            let count = match seen.lookup(e.replica.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            seen.insert(e.replica.clone(), count + 1)
+        }
+    }
+    let out = Vec.new<CountEntry>()
+    for e in frontiers[0].entries {
+        let count = match seen.lookup(e.replica.clone()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        if count == frontiers.len() {
+            let value = match low.lookup(e.replica.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            if value > 0 {
+                out.push(CountEntry { replica: e.replica.clone(), value: value })
             }
         }
-        acc = normalize_counts(next)
-        i = i + 1
     }
-    Frontier { entries: acc }
+    Frontier { entries: out }
 }
 
 pub fn Frontier.to_json(f: Frontier) -> str {
-    std.json.encode(Frontier { entries: normalize_counts(f.entries) })
+    std.json.encode(Frontier { entries: copy_counts(f.entries) })
+}
+
+/// Err instead of emitting JSON that from_json would reject: a
+/// frontier merged from several capped frontiers can hold more
+/// than max_entries replicas.
+pub fn Frontier.try_to_json(f: Frontier) -> Result<str, str> {
+    if !frontier_entries_valid(f.entries) { return .Err("frontier entry replica invalid or too many entries") }
+    if estimate_too_large(counts_json_estimate(f.entries, 256)) {
+        return .Err("frontier JSON too large to round-trip")
+    }
+    checked_json(std.json.encode(Frontier { entries: copy_counts(f.entries) }))
 }
 
 pub fn Frontier.from_json(json: str) -> Result<Frontier, str> {
@@ -276,7 +514,7 @@ pub fn Frontier.from_json(json: str) -> Result<Frontier, str> {
     let parsed = try std.json.decode<Frontier>(json)
     if parsed is .Err(_) { return .Err("invalid frontier JSON") }
     let f = match parsed { .Ok(v) => v, .Err(_) => Frontier.new() }
-    if !counts_valid(f.entries) { return .Err("frontier entry replica invalid or too many entries") }
+    if !frontier_entries_valid(f.entries) { return .Err("frontier entry replica invalid or too many entries") }
     .Ok(Frontier { entries: normalize_counts(f.entries) })
 }
 
@@ -330,17 +568,39 @@ fn normalize_ranges(ranges: Vec<DotRange>) -> Vec<DotRange> {
     out
 }
 
+/// Coverage test over canonical ranges (sorted by (replica, lo),
+/// coalesced -- the invariant every constructor, merge, GC, delta,
+/// and decode maintains): binary search for the last range starting
+/// at or before (replica, seq). Linear scans here made prune/merge
+/// quadratic in the number of GC ranges.
 fn ranges_cover(ranges: Vec<DotRange>, replica: str, seq: u64) -> bool {
-    for r in ranges {
-        if r.replica == replica && seq >= r.lo && seq <= r.hi { return true }
+    let lo: u64 = 0
+    let hi = ranges.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if ranges[mid].replica < replica
+            || (ranges[mid].replica == replica && ranges[mid].lo <= seq) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
     }
-    false
+    if lo == 0 { return false }
+    let candidate = ranges[lo - 1]
+    candidate.replica == replica && seq <= candidate.hi
 }
 
 fn ranges_valid(ranges: Vec<DotRange>) -> bool {
     if ranges.len() > max_entries() { return false }
     for r in ranges {
-        if !is_valid_replica_id(r.replica) || r.lo == 0 || r.hi < r.lo {
+        // hi == u64::MAX is the exhaustion sentinel (as with the
+        // LWW timestamp / RGA seq): a crafted 1..=MAX range would
+        // prune every present and future dot of that replica and
+        // heal its seq to MAX. Legit GC at exactly MAX must rotate
+        // the replica incarnation before shipping state.
+        if !is_valid_replica_id(r.replica) || r.lo == 0 || r.hi < r.lo
+            || r.hi == std.u64.MAX {
             return false
         }
     }
@@ -355,16 +615,14 @@ fn ranges_max_for(ranges: Vec<DotRange>, replica: str) -> u64 {
     top
 }
 
+/// Linear equality over canonical ranges (sorted, coalesced --
+/// merge, GC, delta, and decode all maintain it).
 fn ranges_equal(a: Vec<DotRange>, b: Vec<DotRange>) -> bool {
-    let left = normalize_ranges(a)
-    let right = normalize_ranges(b)
-    if left.len() != right.len() { return false }
+    if a.len() != b.len() { return false }
     let i: u64 = 0
     loop {
-        if i >= left.len() { break }
-        if left[i].replica != right[i].replica
-            || left[i].lo != right[i].lo
-            || left[i].hi != right[i].hi {
+        if i >= a.len() { break }
+        if a[i].replica != b[i].replica || a[i].lo != b[i].lo || a[i].hi != b[i].hi {
             return false
         }
         i = i + 1
@@ -372,12 +630,64 @@ fn ranges_equal(a: Vec<DotRange>, b: Vec<DotRange>) -> bool {
     true
 }
 
-fn merge_ranges(a: Vec<DotRange>, b: Vec<DotRange>) -> Vec<DotRange> {
-    let both = copy_ranges(a)
-    for r in b {
-        both.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+/// True when one canonical range fully contains `r`: merging `r`
+/// into `ranges` then changes nothing (replay fast path). A range
+/// spanning a gap between two ranges is not contained, even when
+/// both endpoints are covered -- merging it would fill the gap.
+fn ranges_contains_range(ranges: Vec<DotRange>, r: DotRange) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if ranges[mid].replica < r.replica
+            || (ranges[mid].replica == r.replica && ranges[mid].lo <= r.lo) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
     }
-    normalize_ranges(both)
+    if lo == 0 { return false }
+    let candidate = ranges[lo - 1]
+    candidate.replica == r.replica && candidate.lo <= r.lo && r.hi <= candidate.hi
+}
+
+fn ranges_dominate(a: Vec<DotRange>, b: Vec<DotRange>) -> bool {
+    for r in b {
+        if !ranges_contains_range(a, r) { return false }
+    }
+    true
+}
+
+fn push_range_coalesced(mut out: Vec<DotRange>, r: DotRange) {
+    if r.lo == 0 || r.hi < r.lo { return }
+    if out.len() > 0 && out[out.len() - 1].replica == r.replica {
+        let last_hi = out[out.len() - 1].hi
+        if r.lo <= last_hi || (last_hi < std.u64.MAX && r.lo == last_hi + 1) {
+            if r.hi > last_hi { out[out.len() - 1].hi = r.hi }
+            return
+        }
+    }
+    out.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+}
+
+/// Linear merge of two canonical range lists (sorted, coalesced).
+fn merge_ranges(a: Vec<DotRange>, b: Vec<DotRange>) -> Vec<DotRange> {
+    let out = Vec.new<DotRange>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        let take_a = if j >= b.len() { true } else if i >= a.len() { false } else if a[i].replica != b[j].replica { a[i].replica < b[j].replica } else { a[i].lo <= b[j].lo }
+        if take_a {
+            push_range_coalesced(mut out, a[i])
+            i = i + 1
+        } else {
+            push_range_coalesced(mut out, b[j])
+            j = j + 1
+        }
+    }
+    out
 }
 
 // ---------- G-Counter ----------
@@ -428,9 +738,8 @@ pub fn GCounter.try_increment(mut c: GCounter, by: u64) -> Result<u64, str> {
         if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
         return .Ok(c.value())
     }
-    let next = try_bump_count(c.counts, c.replica, by)
-    if next is .Err(e) { return .Err(e.clone()) }
-    c.counts = match next { .Ok(v) => v, .Err(_) => c.counts }
+    let bumped = try_bump_count(mut c.counts, c.replica, by)
+    if bumped is .Err(e) { return .Err(e.clone()) }
     .Ok(c.value())
 }
 
@@ -448,7 +757,15 @@ pub fn GCounter.count_for(c: GCounter, replica: str) -> u64 {
     counts_for(c.counts, replica)
 }
 
+/// Ack frontier for delta_since: the slot value applied per replica.
+/// A frontier is a per-document, per-type assertion -- do not reuse
+/// one type's frontier to cut another type's delta or gate its GC.
+pub fn GCounter.frontier(c: GCounter) -> Frontier {
+    Frontier { entries: copy_counts(c.counts) }
+}
+
 pub fn GCounter.merge(mut c: GCounter, other: GCounter) {
+    if counts_dominates(c.counts, other.counts) { return }
     c.counts = merge_counts(c.counts, other.counts)
 }
 
@@ -471,10 +788,15 @@ pub fn GCounter.to_json(c: GCounter) -> str {
     std.json.encode(out)
 }
 
-/// Err instead of emitting JSON that from_json would reject.
+/// Err instead of emitting JSON that from_json would reject:
+/// invalid replica, more than max_entries slots after merging
+/// many replicas, or an encoded form past max_json_len.
 pub fn GCounter.try_to_json(c: GCounter) -> Result<str, str> {
     if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
-    .Ok(c.to_json())
+    if !counts_valid(c.counts) { return .Err("g_counter entry replica invalid or too many entries") }
+    let estimate = counts_json_estimate(c.counts, 256 + json_escaped_len(c.replica))
+    if estimate_too_large(estimate) { return .Err("g_counter JSON too large to round-trip") }
+    checked_json(c.to_json())
 }
 
 /// Canonical replicated-state JSON: local replica blanked, so two
@@ -557,9 +879,8 @@ pub fn PNCounter.try_increment(mut c: PNCounter, by: u64) -> Result<i64, str> {
         if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
         return .Ok(c.value())
     }
-    let next = try_bump_count(c.positive, c.replica, by)
-    if next is .Err(e) { return .Err(e.clone()) }
-    c.positive = match next { .Ok(v) => v, .Err(_) => c.positive }
+    let bumped = try_bump_count(mut c.positive, c.replica, by)
+    if bumped is .Err(e) { return .Err(e.clone()) }
     .Ok(c.value())
 }
 
@@ -568,9 +889,8 @@ pub fn PNCounter.try_decrement(mut c: PNCounter, by: u64) -> Result<i64, str> {
         if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
         return .Ok(c.value())
     }
-    let next = try_bump_count(c.negative, c.replica, by)
-    if next is .Err(e) { return .Err(e.clone()) }
-    c.negative = match next { .Ok(v) => v, .Err(_) => c.negative }
+    let bumped = try_bump_count(mut c.negative, c.replica, by)
+    if bumped is .Err(e) { return .Err(e.clone()) }
     .Ok(c.value())
 }
 
@@ -589,6 +909,14 @@ pub fn PNCounter.dec(mut c: PNCounter) { c.decrement(1) }
 pub fn PNCounter.positive_value(c: PNCounter) -> u64 { counts_value(c.positive) }
 pub fn PNCounter.negative_value(c: PNCounter) -> u64 { counts_value(c.negative) }
 
+/// Ack frontier for delta_since: the *positive* slot applied per
+/// replica. One frontier cannot encode both halves, so delta_since
+/// ships the negative half in full (like tombstones) and the
+/// frontier only gates the positive half.
+pub fn PNCounter.frontier(c: PNCounter) -> Frontier {
+    Frontier { entries: copy_counts(c.positive) }
+}
+
 /// Positive minus negative, saturated to the i64 range.
 pub fn PNCounter.value(c: PNCounter) -> i64 {
     let pos = c.positive_value()
@@ -605,8 +933,12 @@ pub fn PNCounter.value(c: PNCounter) -> i64 {
 }
 
 pub fn PNCounter.merge(mut c: PNCounter, other: PNCounter) {
-    c.positive = merge_counts(c.positive, other.positive)
-    c.negative = merge_counts(c.negative, other.negative)
+    if !counts_dominates(c.positive, other.positive) {
+        c.positive = merge_counts(c.positive, other.positive)
+    }
+    if !counts_dominates(c.negative, other.negative) {
+        c.negative = merge_counts(c.negative, other.negative)
+    }
 }
 
 pub fn PNCounter.merged(c: PNCounter, other: PNCounter) -> PNCounter {
@@ -628,7 +960,13 @@ pub fn PNCounter.to_json(c: PNCounter) -> str {
 
 pub fn PNCounter.try_to_json(c: PNCounter) -> Result<str, str> {
     if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
-    .Ok(c.to_json())
+    if !counts_valid(c.positive) || !counts_valid(c.negative) {
+        return .Err("pn_counter entry replica invalid or too many entries")
+    }
+    let estimate = counts_json_estimate(c.negative,
+        counts_json_estimate(c.positive, 256 + json_escaped_len(c.replica)))
+    if estimate_too_large(estimate) { return .Err("pn_counter JSON too large to round-trip") }
+    checked_json(c.to_json())
 }
 
 /// Canonical replicated-state JSON (local replica blanked); see
@@ -698,6 +1036,15 @@ pub fn LWWRegister.value(r: LWWRegister) -> str { r.value.clone() }
 pub fn LWWRegister.timestamp(r: LWWRegister) -> u64 { r.timestamp }
 pub fn LWWRegister.writer(r: LWWRegister) -> str { r.writer.clone() }
 pub fn LWWRegister.is_set(r: LWWRegister) -> bool { !r.writer.is_empty() }
+
+/// Ack frontier for delta_since: writer -> timestamp of the write
+/// applied. delta_since still ships a write at exactly the acked
+/// timestamp, to settle a same-timestamp tie.
+pub fn LWWRegister.frontier(r: LWWRegister) -> Frontier {
+    let f = Frontier.new()
+    if r.is_set() { let _ = f.observe(r.writer, r.timestamp) }
+    f
+}
 
 pub fn LWWRegister.duplicate(r: LWWRegister) -> LWWRegister {
     LWWRegister {
@@ -793,6 +1140,14 @@ pub fn LWWRegister.merge_bounded(mut r: LWWRegister, other: LWWRegister, now: u6
     true
 }
 
+/// Drift-bounded delta application for untrusted peers: the
+/// delta path must not bypass the bound merge_bounded /
+/// from_json_bounded enforce, or a far-future delta poisons the
+/// register exactly as a far-future full state would.
+pub fn LWWRegister.apply_delta_bounded(mut r: LWWRegister, delta: LWWRegister, now: u64, max_drift: u64) -> bool {
+    r.merge_bounded(delta, now, max_drift)
+}
+
 pub fn LWWRegister.merged(r: LWWRegister, other: LWWRegister) -> LWWRegister {
     let out = r.duplicate()
     out.merge(other)
@@ -809,7 +1164,13 @@ pub fn LWWRegister.to_json(r: LWWRegister) -> str {
 
 pub fn LWWRegister.try_to_json(r: LWWRegister) -> Result<str, str> {
     if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
-    .Ok(r.to_json())
+    if r.writer.is_empty() && (r.timestamp != 0 || !r.value.is_empty()) {
+        return .Err("lww_register write without a writer")
+    }
+    if r.is_set() && !lww_admissible(r.value, r.timestamp, r.writer) {
+        return .Err("lww_register write inadmissible (writer/value/timestamp)")
+    }
+    checked_json(r.to_json())
 }
 
 /// Canonical replicated-state JSON (local replica blanked); see
@@ -963,6 +1324,9 @@ fn or_own_seq_all(adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>, 
     max_u64(top, ranges_max_for(ranges, replica))
 }
 
+/// Order-preserving filter: `entries` must already be canonical
+/// (every constructor maintains that; from_json normalizes first).
+/// Filtering a canonical list stays canonical, so no re-sort.
 fn prune_or_entries(entries: Vec<OrEntry>, ranges: Vec<DotRange>) -> Vec<OrEntry> {
     let out = Vec.new<OrEntry>()
     for e in entries {
@@ -970,7 +1334,7 @@ fn prune_or_entries(entries: Vec<OrEntry>, ranges: Vec<DotRange>) -> Vec<OrEntry
             out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
         }
     }
-    normalize_or_entries(out)
+    out
 }
 
 fn prune_dots(dots: Vec<Dot>, ranges: Vec<DotRange>) -> Vec<Dot> {
@@ -980,17 +1344,199 @@ fn prune_dots(dots: Vec<Dot>, ranges: Vec<DotRange>) -> Vec<Dot> {
             out.push(dot(d.replica, d.seq))
         }
     }
-    normalize_dots(out)
+    out
 }
 
-/// Observed-max frontier of an OR-shaped state (adds+removes+ranges).
+/// Linear merge of two canonical entry lists. A dot present on both
+/// sides keeps the smaller value, as in normalize_or_entries.
+fn merge_or_entries_sorted(a: Vec<OrEntry>, b: Vec<OrEntry>) -> Vec<OrEntry> {
+    let out = Vec.new<OrEntry>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        if j >= b.len() || (i < a.len() && (a[i].replica < b[j].replica || (a[i].replica == b[j].replica && a[i].seq < b[j].seq))) {
+            out.push(OrEntry { value: a[i].value.clone(), replica: a[i].replica.clone(), seq: a[i].seq })
+            i = i + 1
+        } else if i >= a.len() || b[j].replica < a[i].replica || (b[j].replica == a[i].replica && b[j].seq < a[i].seq) {
+            out.push(OrEntry { value: b[j].value.clone(), replica: b[j].replica.clone(), seq: b[j].seq })
+            j = j + 1
+        } else {
+            let keep = if a[i].value <= b[j].value { a[i].value.clone() } else { b[j].value.clone() }
+            out.push(OrEntry { value: keep, replica: a[i].replica.clone(), seq: a[i].seq })
+            i = i + 1
+            j = j + 1
+        }
+    }
+    out
+}
+
+/// Linear merge of two canonical dot lists.
+fn merge_dots_sorted(a: Vec<Dot>, b: Vec<Dot>) -> Vec<Dot> {
+    let out = Vec.new<Dot>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        if j >= b.len() || (i < a.len() && (a[i].replica < b[j].replica || (a[i].replica == b[j].replica && a[i].seq < b[j].seq))) {
+            out.push(dot(a[i].replica, a[i].seq))
+            i = i + 1
+        } else if i >= a.len() || b[j].replica < a[i].replica || (b[j].replica == a[i].replica && b[j].seq < a[i].seq) {
+            out.push(dot(b[j].replica, b[j].seq))
+            j = j + 1
+        } else {
+            out.push(dot(a[i].replica, a[i].seq))
+            i = i + 1
+            j = j + 1
+        }
+    }
+    out
+}
+
+/// Index of dot (replica, seq) in canonical entries, or len().
+fn or_entry_index(entries: Vec<OrEntry>, replica: str, seq: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].replica < replica
+            || (entries[mid].replica == replica && entries[mid].seq < seq) {
+            lo = mid + 1
+        } else if entries[mid].replica > replica
+            || (entries[mid].replica == replica && entries[mid].seq > seq) {
+            hi = mid
+        } else {
+            return mid
+        }
+    }
+    entries.len()
+}
+
+fn dot_in_sorted(dots: Vec<Dot>, replica: str, seq: u64) -> bool {
+    let lo: u64 = 0
+    let hi = dots.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if dots[mid].replica < replica
+            || (dots[mid].replica == replica && dots[mid].seq < seq) {
+            lo = mid + 1
+        } else if dots[mid].replica > replica
+            || (dots[mid].replica == replica && dots[mid].seq > seq) {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// True when merging the OR-shaped `other` into `s` changes
+/// nothing: every add dot is present with a value that already
+/// wins the tie-break (or is GC-covered), every tombstone is
+/// present or covered, and every GC range is contained. Replayed
+/// deltas and empty merges then skip cloning the whole state.
+fn or_state_dominated(
+    adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>,
+    other_adds: Vec<OrEntry>, other_removes: Vec<Dot>, other_ranges: Vec<DotRange>,
+) -> bool {
+    if !ranges_dominate(ranges, other_ranges) { return false }
+    for e in other_adds {
+        if ranges_cover(ranges, e.replica, e.seq) { continue }
+        let idx = or_entry_index(adds, e.replica, e.seq)
+        if idx >= adds.len() || adds[idx].value > e.value { return false }
+    }
+    for d in other_removes {
+        if ranges_cover(ranges, d.replica, d.seq) { continue }
+        if !dot_in_sorted(removes, d.replica, d.seq) { return false }
+    }
+    true
+}
+
+/// Prune-aware linear equality of canonical OR-shaped state:
+/// entries/tombstones covered by their own GC ranges are skipped
+/// on both sides, so equals agrees with canonical_json (which
+/// prunes) without cloning or re-sorting either side.
+fn or_state_equal(
+    a_adds: Vec<OrEntry>, a_removes: Vec<Dot>, a_ranges: Vec<DotRange>,
+    b_adds: Vec<OrEntry>, b_removes: Vec<Dot>, b_ranges: Vec<DotRange>,
+) -> bool {
+    if !ranges_equal(a_ranges, b_ranges) { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        loop {
+            if i >= a_adds.len() { break }
+            if !ranges_cover(a_ranges, a_adds[i].replica, a_adds[i].seq) { break }
+            i = i + 1
+        }
+        loop {
+            if j >= b_adds.len() { break }
+            if !ranges_cover(b_ranges, b_adds[j].replica, b_adds[j].seq) { break }
+            j = j + 1
+        }
+        if i >= a_adds.len() || j >= b_adds.len() {
+            if i < a_adds.len() || j < b_adds.len() { return false }
+            break
+        }
+        if a_adds[i].value != b_adds[j].value
+            || a_adds[i].replica != b_adds[j].replica
+            || a_adds[i].seq != b_adds[j].seq {
+            return false
+        }
+        i = i + 1
+        j = j + 1
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    loop {
+        loop {
+            if x >= a_removes.len() { break }
+            if !ranges_cover(a_ranges, a_removes[x].replica, a_removes[x].seq) { break }
+            x = x + 1
+        }
+        loop {
+            if y >= b_removes.len() { break }
+            if !ranges_cover(b_ranges, b_removes[y].replica, b_removes[y].seq) { break }
+            y = y + 1
+        }
+        if x >= a_removes.len() || y >= b_removes.len() {
+            return x >= a_removes.len() && y >= b_removes.len()
+        }
+        if !a_removes[x].equals(b_removes[y]) { return false }
+        x = x + 1
+        y = y + 1
+    }
+}
+
+/// Contiguous frontier of an OR-shaped state (adds+removes+ranges):
+/// per replica, the highest seq such that every dot 1..=seq is
+/// present as an add, a tombstone, or a GC range. OR/MV dots are
+/// minted densely, so a gap proves this state is partial (a delta
+/// applied out of order, crafted JSON, a remove-only snapshot) and
+/// the frontier must stop at the gap: an observed-max frontier
+/// would launder a partial state into an ack claiming dots never
+/// seen, and delta_since/GC gated on it would silently skip them.
 /// This is what this replica has seen, not proof peers acked it.
 fn or_frontier(adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>) -> Frontier {
-    let f = Frontier.new()
-    for e in adds { let _ = f.observe(e.replica, e.seq) }
-    for d in removes { let _ = f.observe(d.replica, d.seq) }
-    for r in ranges { let _ = f.observe(r.replica, r.hi) }
-    f
+    let dots = Vec.new<Dot>()
+    for e in adds { dots.push(dot(e.replica, e.seq)) }
+    // Adds/entries, removes, and ranges are all canonical (sorted),
+    // so this stays linear instead of observe-per-dot re-sorting.
+    let all_dots = merge_dots_sorted(dots, removes)
+    let dot_ranges = Vec.new<DotRange>()
+    for d in all_dots {
+        dot_ranges.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
+    }
+    let intervals = merge_ranges(dot_ranges, ranges)
+    let entries = Vec.new<CountEntry>()
+    for interval in intervals {
+        if interval.lo == 1 {
+            entries.push(CountEntry { replica: interval.replica.clone(), value: interval.hi })
+        }
+    }
+    Frontier { entries: entries }
 }
 
 pub fn ORSet.duplicate(s: ORSet) -> ORSet {
@@ -1031,15 +1577,54 @@ pub fn ORSet.try_add(mut s: ORSet, value: str) -> Result<Dot, str> {
     if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
     if !valid_value(value) { return .Err("value too large") }
     if s.adds.len() >= max_entries() { return .Err("or_set state full") }
-    // Heal seq from everything visible before minting.
-    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
+    // Invariant: s.seq is at or above every dot this replica minted
+    // in this state (constructors, merge, decode, and GC all heal
+    // it), so minting is O(1) here, not a rescan.
     if s.seq == std.u64.MAX { return .Err("or_set seq exhausted; rotate replica incarnation") }
     s.seq = s.seq + 1
     let minted = dot(s.replica, s.seq)
-    let next = copy_or_entries(s.adds)
-    next.push(OrEntry { value: value.clone(), replica: s.replica.clone(), seq: s.seq })
-    s.adds = normalize_or_entries(next)
+    let entry = OrEntry { value: value.clone(), replica: s.replica.clone(), seq: s.seq }
+    if s.adds.is_empty() || s.adds[s.adds.len() - 1].replica <= s.replica {
+        // New dot sorts last: append in place, no copy, no sort.
+        s.adds.push(entry)
+    } else {
+        s.adds = merge_or_entries_sorted(s.adds, [entry])
+    }
     .Ok(minted)
+}
+
+/// Checked bulk add: mints one fresh dot per value, atomically --
+/// every value is validated before any dot is minted, so an Err
+/// leaves the set and its sequence untouched. This is the import
+/// path for large sets: O(n + k) instead of k single adds each
+/// rescanning state. Returns how many values were added.
+pub fn ORSet.try_add_many(mut s: ORSet, values: Vec<str>) -> Result<u64, str> {
+    if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
+    for v in values {
+        if !valid_value(v) { return .Err("value too large") }
+    }
+    if values.len() > max_entries() || s.adds.len() > max_entries() - values.len() {
+        return .Err("or_set state full")
+    }
+    if values.len() > std.u64.MAX - s.seq {
+        return .Err("or_set seq exhausted; rotate replica incarnation")
+    }
+    let fresh = Vec.new<OrEntry>()
+    for v in values {
+        s.seq = s.seq + 1
+        fresh.push(OrEntry { value: v.clone(), replica: s.replica.clone(), seq: s.seq })
+    }
+    if s.adds.is_empty() || s.adds[s.adds.len() - 1].replica <= s.replica {
+        for e in fresh { s.adds.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq }) }
+    } else {
+        s.adds = merge_or_entries_sorted(s.adds, fresh)
+    }
+    .Ok(values.len())
+}
+
+/// Legacy bulk add: 0 and no change on any try_add_many failure.
+pub fn ORSet.add_many(mut s: ORSet, values: Vec<str>) -> u64 {
+    match s.try_add_many(values) { .Ok(n) => n, .Err(_) => 0 }
 }
 
 /// Add a value and return the dot minted for this add. Adding a value
@@ -1058,10 +1643,11 @@ fn tombstone_set(removes: Vec<Dot>) -> std.Set<str> {
 }
 
 pub fn ORSet.contains(s: ORSet, value: str) -> bool {
-    let dead = tombstone_set(s.removes)
+    // Binary-search tombstones per matching add instead of
+    // building a hash set of every tombstone per call.
     for e in s.adds {
         if e.value == value
-            && !dead.contains(dot_key(e.replica, e.seq))
+            && !dot_in_sorted(s.removes, e.replica, e.seq)
             && !ranges_cover(s.gc_ranges, e.replica, e.seq) {
             return true
         }
@@ -1073,12 +1659,26 @@ pub fn ORSet.contains(s: ORSet, value: str) -> bool {
 /// when the value was present. A concurrent add elsewhere is not
 /// observed here, so it survives the merge.
 pub fn ORSet.remove(mut s: ORSet, value: str) -> bool {
-    let was_present = s.contains(value)
-    let next = copy_dots(s.removes)
+    // Adds are canonical, so the dots for one value come out in
+    // canonical order and merge into removes linearly. Removing
+    // an absent (or already fully tombstoned) value changes
+    // nothing and must not clone every tombstone to prove it:
+    // replayed removes stay cheap at any state size.
+    let retiring = Vec.new<Dot>()
+    let was_present = false
+    let all_dead = true
     for e in s.adds {
-        if e.value == value { next.push(dot(e.replica, e.seq)) }
+        if e.value == value {
+            retiring.push(dot(e.replica, e.seq))
+            if !dot_in_sorted(s.removes, e.replica, e.seq)
+                && !ranges_cover(s.gc_ranges, e.replica, e.seq) {
+                was_present = true
+                all_dead = false
+            }
+        }
     }
-    s.removes = normalize_dots(next)
+    if retiring.is_empty() || all_dead { return was_present }
+    s.removes = merge_dots_sorted(s.removes, retiring)
     was_present
 }
 
@@ -1099,11 +1699,15 @@ pub fn ORSet.values(s: ORSet) -> Vec<str> {
 }
 
 pub fn ORSet.len(s: ORSet) -> u64 { s.values().len() }
+/// Stored add entries, tombstoned ones included (state size, and
+/// the size of a delta's add list).
+pub fn ORSet.add_count(s: ORSet) -> u64 { s.adds.len() }
 pub fn ORSet.is_empty(s: ORSet) -> bool { s.len() == 0 }
 pub fn ORSet.tombstone_count(s: ORSet) -> u64 { s.removes.len() }
-pub fn ORSet.gc_range_count(s: ORSet) -> u64 { normalize_ranges(s.gc_ranges).len() }
+pub fn ORSet.gc_range_count(s: ORSet) -> u64 { s.gc_ranges.len() }
 
-/// Observed-max frontier of this state; see Frontier.
+/// Contiguous frontier of this state (stops at the first missing
+/// dot per replica); see Frontier.
 pub fn ORSet.frontier(s: ORSet) -> Frontier {
     or_frontier(s.adds, s.removes, s.gc_ranges)
 }
@@ -1116,16 +1720,18 @@ pub fn ORSet.frontier(s: ORSet) -> Frontier {
 /// A frontier that over-claims acks is a caller bug: GC then prunes
 /// adds some member has not seen removed, exactly as in every CRDT.
 pub fn ORSet.gc(mut s: ORSet, frontier: Frontier) -> u64 {
-    let ranges = copy_ranges(s.gc_ranges)
-    let compacted: u64 = 0
-    for d in normalize_dots(s.removes) {
+    if frontier.is_empty() { return 0 }
+    let fresh = Vec.new<DotRange>()
+    for d in s.removes {
         if frontier.dominates(d.replica, d.seq)
             && !ranges_cover(s.gc_ranges, d.replica, d.seq) {
-            ranges.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
-            compacted = compacted + 1
+            fresh.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
         }
     }
+    let compacted = fresh.len()
     if compacted == 0 { return 0 }
+    let ranges = copy_ranges(s.gc_ranges)
+    for r in fresh { ranges.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi }) }
     s.gc_ranges = normalize_ranges(ranges)
     s.adds = prune_or_entries(s.adds, s.gc_ranges)
     s.removes = prune_dots(s.removes, s.gc_ranges)
@@ -1141,17 +1747,21 @@ pub fn ORSet.gc_acknowledged(mut s: ORSet, acks: Vec<Frontier>) -> u64 {
 }
 
 pub fn ORSet.merge(mut s: ORSet, other: ORSet) {
-    s.gc_ranges = merge_ranges(s.gc_ranges, other.gc_ranges)
-    let adds = copy_or_entries(s.adds)
-    for e in other.adds {
-        adds.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    if or_state_dominated(s.adds, s.removes, s.gc_ranges, other.adds, other.removes, other.gc_ranges) {
+        return
     }
+    s.gc_ranges = merge_ranges(s.gc_ranges, other.gc_ranges)
     // Adds covered by a compacted-tombstone range stay deleted even
     // when a stale pre-GC state reintroduces them.
-    s.adds = prune_or_entries(adds, s.gc_ranges)
-    let removes = copy_dots(s.removes)
-    for d in other.removes { removes.push(dot(d.replica, d.seq)) }
-    s.removes = prune_dots(removes, s.gc_ranges)
+    let merged_adds = merge_or_entries_sorted(s.adds, other.adds)
+    let merged_removes = merge_dots_sorted(s.removes, other.removes)
+    if s.gc_ranges.is_empty() {
+        s.adds = merged_adds
+        s.removes = merged_removes
+    } else {
+        s.adds = prune_or_entries(merged_adds, s.gc_ranges)
+        s.removes = prune_dots(merged_removes, s.gc_ranges)
+    }
     // Never reuse a dot this replica already minted elsewhere.
     s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
 }
@@ -1163,29 +1773,7 @@ pub fn ORSet.merged(s: ORSet, other: ORSet) -> ORSet {
 }
 
 pub fn ORSet.equals(s: ORSet, other: ORSet) -> bool {
-    let left_adds = normalize_or_entries(s.adds)
-    let right_adds = normalize_or_entries(other.adds)
-    if left_adds.len() != right_adds.len() { return false }
-    let i: u64 = 0
-    loop {
-        if i >= left_adds.len() { break }
-        if left_adds[i].value != right_adds[i].value
-            || left_adds[i].replica != right_adds[i].replica
-            || left_adds[i].seq != right_adds[i].seq {
-            return false
-        }
-        i = i + 1
-    }
-    let left_removes = normalize_dots(s.removes)
-    let right_removes = normalize_dots(other.removes)
-    if left_removes.len() != right_removes.len() { return false }
-    let j: u64 = 0
-    loop {
-        if j >= left_removes.len() { break }
-        if !left_removes[j].equals(right_removes[j]) { return false }
-        j = j + 1
-    }
-    ranges_equal(s.gc_ranges, other.gc_ranges)
+    or_state_equal(s.adds, s.removes, s.gc_ranges, other.adds, other.removes, other.gc_ranges)
 }
 
 pub fn ORSet.to_json(s: ORSet) -> str {
@@ -1198,7 +1786,18 @@ pub fn ORSet.to_json(s: ORSet) -> str {
 
 pub fn ORSet.try_to_json(s: ORSet) -> Result<str, str> {
     if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
-    .Ok(s.to_json())
+    if s.adds.len() > max_entries() || s.removes.len() > max_entries()
+        || !ranges_valid(s.gc_ranges) {
+        return .Err("or_set state too large to round-trip")
+    }
+    // Refuse before duplicating/pruning/encoding oversized state.
+    let estimate = ranges_json_estimate(s.gc_ranges,
+        dots_json_estimate(s.removes,
+            or_entries_json_estimate(s.adds, 256 + json_escaped_len(s.replica))))
+    if estimate_too_large(estimate) {
+        return .Err("or_set state too large to round-trip")
+    }
+    checked_json(s.to_json())
 }
 
 /// Canonical replicated-state JSON: local replica blanked and seq
@@ -1240,8 +1839,8 @@ pub fn ORSet.from_json(json: str) -> Result<ORSet, str> {
         }
     }
     s.gc_ranges = normalize_ranges(s.gc_ranges)
-    s.adds = prune_or_entries(s.adds, s.gc_ranges)
-    s.removes = prune_dots(s.removes, s.gc_ranges)
+    s.adds = prune_or_entries(normalize_or_entries(s.adds), s.gc_ranges)
+    s.removes = prune_dots(normalize_dots(s.removes), s.gc_ranges)
     s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
     .Ok(s)
 }
@@ -1311,16 +1910,20 @@ pub fn MVRegister.try_set(mut r: MVRegister, value: str) -> Result<Dot, str> {
     if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
     if !valid_value(value) { return .Err("value too large") }
     if r.entries.len() >= max_entries() { return .Err("mv_register state full") }
-    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+    // Sequence invariant as in ORSet.try_add: r.seq already sits at
+    // or above every dot this replica minted in this state.
     if r.seq == std.u64.MAX { return .Err("mv_register seq exhausted; rotate replica incarnation") }
-    let removes = copy_dots(r.removes)
-    for e in r.entries { removes.push(dot(e.replica, e.seq)) }
-    r.removes = prune_dots(removes, r.gc_ranges)
+    let retiring = Vec.new<Dot>()
+    for e in r.entries { retiring.push(dot(e.replica, e.seq)) }
+    r.removes = prune_dots(merge_dots_sorted(r.removes, retiring), r.gc_ranges)
     r.seq = r.seq + 1
     let minted = dot(r.replica, r.seq)
-    let next = copy_or_entries(r.entries)
-    next.push(OrEntry { value: value.clone(), replica: r.replica.clone(), seq: r.seq })
-    r.entries = prune_or_entries(next, r.gc_ranges)
+    let entry = OrEntry { value: value.clone(), replica: r.replica.clone(), seq: r.seq }
+    if r.entries.is_empty() || r.entries[r.entries.len() - 1].replica <= r.replica {
+        r.entries.push(entry)
+    } else {
+        r.entries = merge_or_entries_sorted(r.entries, [entry])
+    }
     .Ok(minted)
 }
 
@@ -1348,8 +1951,10 @@ pub fn MVRegister.values(r: MVRegister) -> Vec<str> {
 }
 
 pub fn MVRegister.is_set(r: MVRegister) -> bool { !r.values().is_empty() }
+/// Stored write entries, tombstoned ones included.
+pub fn MVRegister.entry_count(r: MVRegister) -> u64 { r.entries.len() }
 pub fn MVRegister.tombstone_count(r: MVRegister) -> u64 { r.removes.len() }
-pub fn MVRegister.gc_range_count(r: MVRegister) -> u64 { normalize_ranges(r.gc_ranges).len() }
+pub fn MVRegister.gc_range_count(r: MVRegister) -> u64 { r.gc_ranges.len() }
 
 pub fn MVRegister.frontier(r: MVRegister) -> Frontier {
     or_frontier(r.entries, r.removes, r.gc_ranges)
@@ -1357,16 +1962,18 @@ pub fn MVRegister.frontier(r: MVRegister) -> Frontier {
 
 /// Frontier-gated tombstone compaction; see ORSet.gc.
 pub fn MVRegister.gc(mut r: MVRegister, frontier: Frontier) -> u64 {
-    let ranges = copy_ranges(r.gc_ranges)
-    let compacted: u64 = 0
-    for d in normalize_dots(r.removes) {
+    if frontier.is_empty() { return 0 }
+    let fresh = Vec.new<DotRange>()
+    for d in r.removes {
         if frontier.dominates(d.replica, d.seq)
             && !ranges_cover(r.gc_ranges, d.replica, d.seq) {
-            ranges.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
-            compacted = compacted + 1
+            fresh.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
         }
     }
+    let compacted = fresh.len()
     if compacted == 0 { return 0 }
+    let ranges = copy_ranges(r.gc_ranges)
+    for range in fresh { ranges.push(DotRange { replica: range.replica.clone(), lo: range.lo, hi: range.hi }) }
     r.gc_ranges = normalize_ranges(ranges)
     r.entries = prune_or_entries(r.entries, r.gc_ranges)
     r.removes = prune_dots(r.removes, r.gc_ranges)
@@ -1380,15 +1987,19 @@ pub fn MVRegister.gc_acknowledged(mut r: MVRegister, acks: Vec<Frontier>) -> u64
 }
 
 pub fn MVRegister.merge(mut r: MVRegister, other: MVRegister) {
-    r.gc_ranges = merge_ranges(r.gc_ranges, other.gc_ranges)
-    let entries = copy_or_entries(r.entries)
-    for e in other.entries {
-        entries.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    if or_state_dominated(r.entries, r.removes, r.gc_ranges, other.entries, other.removes, other.gc_ranges) {
+        return
     }
-    r.entries = prune_or_entries(entries, r.gc_ranges)
-    let removes = copy_dots(r.removes)
-    for d in other.removes { removes.push(dot(d.replica, d.seq)) }
-    r.removes = prune_dots(removes, r.gc_ranges)
+    r.gc_ranges = merge_ranges(r.gc_ranges, other.gc_ranges)
+    let merged_entries = merge_or_entries_sorted(r.entries, other.entries)
+    let merged_removes = merge_dots_sorted(r.removes, other.removes)
+    if r.gc_ranges.is_empty() {
+        r.entries = merged_entries
+        r.removes = merged_removes
+    } else {
+        r.entries = prune_or_entries(merged_entries, r.gc_ranges)
+        r.removes = prune_dots(merged_removes, r.gc_ranges)
+    }
     r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
 }
 
@@ -1399,29 +2010,7 @@ pub fn MVRegister.merged(r: MVRegister, other: MVRegister) -> MVRegister {
 }
 
 pub fn MVRegister.equals(r: MVRegister, other: MVRegister) -> bool {
-    let left = prune_or_entries(r.entries, r.gc_ranges)
-    let right = prune_or_entries(other.entries, other.gc_ranges)
-    if left.len() != right.len() { return false }
-    let i: u64 = 0
-    loop {
-        if i >= left.len() { break }
-        if left[i].value != right[i].value
-            || left[i].replica != right[i].replica
-            || left[i].seq != right[i].seq {
-            return false
-        }
-        i = i + 1
-    }
-    let left_removes = prune_dots(r.removes, r.gc_ranges)
-    let right_removes = prune_dots(other.removes, other.gc_ranges)
-    if left_removes.len() != right_removes.len() { return false }
-    let j: u64 = 0
-    loop {
-        if j >= left_removes.len() { break }
-        if !left_removes[j].equals(right_removes[j]) { return false }
-        j = j + 1
-    }
-    ranges_equal(r.gc_ranges, other.gc_ranges)
+    or_state_equal(r.entries, r.removes, r.gc_ranges, other.entries, other.removes, other.gc_ranges)
 }
 
 pub fn MVRegister.to_json(r: MVRegister) -> str {
@@ -1434,7 +2023,17 @@ pub fn MVRegister.to_json(r: MVRegister) -> str {
 
 pub fn MVRegister.try_to_json(r: MVRegister) -> Result<str, str> {
     if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
-    .Ok(r.to_json())
+    if r.entries.len() > max_entries() || r.removes.len() > max_entries()
+        || !ranges_valid(r.gc_ranges) {
+        return .Err("mv_register state too large to round-trip")
+    }
+    let estimate = ranges_json_estimate(r.gc_ranges,
+        dots_json_estimate(r.removes,
+            or_entries_json_estimate(r.entries, 256 + json_escaped_len(r.replica))))
+    if estimate_too_large(estimate) {
+        return .Err("mv_register state too large to round-trip")
+    }
+    checked_json(r.to_json())
 }
 
 pub fn MVRegister.canonical_json(r: MVRegister) -> str {
@@ -1473,8 +2072,8 @@ pub fn MVRegister.from_json(json: str) -> Result<MVRegister, str> {
         }
     }
     r.gc_ranges = normalize_ranges(r.gc_ranges)
-    r.entries = prune_or_entries(r.entries, r.gc_ranges)
-    r.removes = prune_dots(r.removes, r.gc_ranges)
+    r.entries = prune_or_entries(normalize_or_entries(r.entries), r.gc_ranges)
+    r.removes = prune_dots(normalize_dots(r.removes), r.gc_ranges)
     r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
     .Ok(r)
 }
@@ -1596,6 +2195,8 @@ fn rga_max_seq(nodes: Vec<RgaNode>) -> u64 {
     top
 }
 
+/// Order-preserving filter; `nodes` must be canonical (from_json
+/// normalizes first). Filtering stays canonical, so no re-sort.
 fn prune_rga_nodes(nodes: Vec<RgaNode>, ranges: Vec<DotRange>) -> Vec<RgaNode> {
     let out = Vec.new<RgaNode>()
     for n in nodes {
@@ -1603,7 +2204,37 @@ fn prune_rga_nodes(nodes: Vec<RgaNode>, ranges: Vec<DotRange>) -> Vec<RgaNode> {
             out.push(clone_rga_node(n))
         }
     }
-    normalize_rga_nodes(out)
+    out
+}
+
+/// Linear merge of two canonical node lists. A dot on both sides
+/// keeps deleted = either side deleted and the smaller
+/// (parent_replica, parent_seq, value) tuple, as in
+/// normalize_rga_nodes.
+fn merge_rga_nodes_sorted(a: Vec<RgaNode>, b: Vec<RgaNode>) -> Vec<RgaNode> {
+    let out = Vec.new<RgaNode>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        if j >= b.len() || (i < a.len() && (a[i].replica < b[j].replica || (a[i].replica == b[j].replica && a[i].seq < b[j].seq))) {
+            out.push(clone_rga_node(a[i]))
+            i = i + 1
+        } else if i >= a.len() || b[j].replica < a[i].replica || (b[j].replica == a[i].replica && b[j].seq < a[i].seq) {
+            out.push(clone_rga_node(b[j]))
+            j = j + 1
+        } else {
+            let a_wins = a[i].parent_replica < b[j].parent_replica
+                || (a[i].parent_replica == b[j].parent_replica && a[i].parent_seq < b[j].parent_seq)
+                || (a[i].parent_replica == b[j].parent_replica && a[i].parent_seq == b[j].parent_seq && a[i].value <= b[j].value)
+            let keep = if a_wins { clone_rga_node(a[i]) } else { clone_rga_node(b[j]) }
+            keep.deleted = a[i].deleted || b[j].deleted
+            out.push(keep)
+            i = i + 1
+            j = j + 1
+        }
+    }
+    out
 }
 
 fn rga_seq_floor(t: RgaText) -> u64 {
@@ -1623,10 +2254,51 @@ pub fn RgaText.duplicate(t: RgaText) -> RgaText {
     }
 }
 
+/// Highest seq the given replica itself has minted or reserved
+/// in this state: its nodes, GC ranges, and parent dots naming
+/// it (an orphan parent must never be re-minted as a node).
+fn rga_own_floor(t: RgaText, replica: str) -> u64 {
+    let top = ranges_max_for(t.gc_ranges, replica)
+    for n in t.nodes {
+        if n.replica == replica { top = max_u64(top, n.seq) }
+        if n.parent_replica == replica { top = max_u64(top, n.parent_seq) }
+    }
+    top
+}
+
+/// The seq this incarnation mints from: normally the Lamport
+/// floor (t.seq may sit above it after a delta), except a fresh
+/// incarnation rotated out of exhaustion, whose seq restarted at
+/// its own floor while MAX-seq nodes remain in state. Merge and
+/// GC must preserve that restart instead of re-bricking it by
+/// recomputing the global floor.
+fn rga_effective_seq(t: RgaText) -> u64 {
+    let global_floor = rga_seq_floor(t)
+    if global_floor == std.u64.MAX && t.seq < std.u64.MAX {
+        max_u64(t.seq, rga_own_floor(t, t.replica))
+    } else {
+        max_u64(t.seq, global_floor)
+    }
+}
+
 pub fn RgaText.with_replica(t: RgaText, replica: str) -> RgaText {
     let out = t.duplicate()
     out.replica = replica.clone()
-    out.seq = rga_seq_floor(out)
+    let floor = rga_seq_floor(out)
+    // Rotating to a fresh replica incarnation must recover from
+    // Lamport exhaustion: when the floor is u64::MAX (a crafted
+    // or genuinely exhausted clock merged in), keeping it would
+    // brick every future insert under any replica id, unlike
+    // OR-Set/MV-Register where a fork recovers. The fresh writer
+    // restarts from its own floor -- its dots stay unique, and
+    // convergence stays deterministic; only insert positioning
+    // against MAX-seq siblings degrades. Forking to the same
+    // replica keeps the exhausted floor (its dots are spent).
+    out.seq = if floor == std.u64.MAX && replica != t.replica {
+        rga_own_floor(out, replica)
+    } else {
+        floor
+    }
     out
 }
 
@@ -1635,109 +2307,192 @@ pub fn RgaText.try_with_replica(t: RgaText, replica: str) -> Result<RgaText, str
     .Ok(t.with_replica(replica))
 }
 
-/// Children of one parent, in reading order: descending (seq,
-/// replica), so the newest insert sits closest to its anchor.
-fn rga_sort_reading(mut nodes: Vec<RgaNode>) {
-    nodes.sort_by({ x, y =>
-        if x.seq > y.seq { return .Less }
-        if x.seq < y.seq { return .Greater }
-        if x.replica > y.replica { return .Less }
-        if x.replica < y.replica { return .Greater }
-        .Equal
-    })
+/// One child edge for traversal: node `idx` anchored after node
+/// `parent_idx` (nodes.len() is the root / missing-parent sentinel).
+/// Sorting edges by parent groups siblings together; binary search
+/// finds a node's children. Edges hold indexes, not cloned strings.
+@derive(Copy)
+struct RgaChild {
+    parent_idx: u64
+    idx: u64
 }
 
-/// Every node in reading order, tombstones included. A node whose
-/// parent has not arrived yet reads at the head until the parent
-/// merges in; a parent cycle in hand-crafted state cannot loop the
-/// traversal, its nodes read after the reachable text. Indexed with
-/// a children map + visited set, so traversal is O(n log deg), not
-/// the O(n^2) rescan this replaced.
-fn rga_ordered(t: RgaText) -> Vec<RgaNode> {
-    let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
-    let exists = std.Set.new<str>()
-    for n in nodes { let _ = exists.insert(dot_key(n.replica, n.seq)) }
-    let children = std.Map.new<str, Vec<RgaNode>>()
-    let heads = Vec.new<RgaNode>()
-    for n in nodes {
-        let parent_is_root = n.parent_seq == 0 && n.parent_replica.is_empty()
-        if parent_is_root || !exists.contains(dot_key(n.parent_replica, n.parent_seq)) {
-            heads.push(clone_rga_node(n))
+/// Index of dot (replica, seq) in canonical nodes, or nodes.len().
+fn rga_node_index(nodes: Vec<RgaNode>, replica: str, seq: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = nodes.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if nodes[mid].replica < replica || (nodes[mid].replica == replica && nodes[mid].seq < seq) {
+            lo = mid + 1
+        } else if nodes[mid].replica > replica || (nodes[mid].replica == replica && nodes[mid].seq > seq) {
+            hi = mid
         } else {
-            let key = dot_key(n.parent_replica, n.parent_seq)
-            let siblings = match children.lookup(key.clone()) {
-                .Some(v) => copy_rga_nodes(v),
-                .None => Vec.new<RgaNode>(),
-            }
-            siblings.push(clone_rga_node(n))
-            children.insert(key, siblings)
+            return mid
         }
     }
-    rga_sort_reading(mut heads)
-    let ordered = Vec.new<RgaNode>()
-    let visited = std.Set.new<str>()
-    let stack = Vec.new<RgaNode>()
+    nodes.len()
+}
+
+/// First child edge anchored after `parent_idx` in sorted edges.
+fn rga_children_start(children: Vec<RgaChild>, parent_idx: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = children.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if children[mid].parent_idx < parent_idx {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Node indexes in reading order, tombstones included. A node whose
+/// parent has not arrived yet reads at the head until the parent
+/// merges in; a parent cycle in hand-crafted state cannot loop the
+/// traversal, its nodes read after the reachable text. Edges are
+/// sorted once and children found by binary search: O(n log n),
+/// no string-key hash map and no per-node string clones, both of
+/// which dominated text() at 100k nodes.
+fn rga_ordered_indices(nodes: Vec<RgaNode>) -> Vec<u64> {
+    let sentinel = nodes.len()
+    let children = Vec.new<RgaChild>()
+    let heads = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= nodes.len() { break }
+        let parent_is_root = nodes[i].parent_seq == 0 && nodes[i].parent_replica.is_empty()
+        let parent_idx = if parent_is_root {
+            sentinel
+        } else {
+            rga_node_index(nodes, nodes[i].parent_replica, nodes[i].parent_seq)
+        }
+        if parent_idx >= sentinel {
+            heads.push(i)
+        } else {
+            children.push(RgaChild { parent_idx: parent_idx, idx: i })
+        }
+        i = i + 1
+    }
+    children.sort_by({ x, y =>
+        if x.parent_idx < y.parent_idx { return .Less }
+        if x.parent_idx > y.parent_idx { return .Greater }
+        if nodes[x.idx].seq > nodes[y.idx].seq { return .Less }
+        if nodes[x.idx].seq < nodes[y.idx].seq { return .Greater }
+        if nodes[x.idx].replica > nodes[y.idx].replica { return .Less }
+        if nodes[x.idx].replica < nodes[y.idx].replica { return .Greater }
+        .Equal
+    })
+    heads.sort_by({ x, y =>
+        if nodes[x].seq > nodes[y].seq { return .Less }
+        if nodes[x].seq < nodes[y].seq { return .Greater }
+        if nodes[x].replica > nodes[y].replica { return .Less }
+        if nodes[x].replica < nodes[y].replica { return .Greater }
+        .Equal
+    })
+    let ordered = Vec.new<u64>()
+    let visited = Vec.filled<bool>(nodes.len(), false)
+    let stack = Vec.new<u64>()
     let h = heads.len()
     loop {
         if h == 0 { break }
         h = h - 1
-        stack.push(clone_rga_node(heads[h]))
+        stack.push(heads[h])
     }
     loop {
         if stack.is_empty() {
-            // Sweep anything unreachable (parent cycles) in id order.
-            let rest = Vec.new<RgaNode>()
-            for n in nodes {
-                if !visited.contains(dot_key(n.replica, n.seq)) {
-                    rest.push(clone_rga_node(n))
-                }
+            // Sweep anything unreachable (parent cycles) in reading order.
+            let rest = Vec.new<u64>()
+            let r: u64 = 0
+            loop {
+                if r >= nodes.len() { break }
+                if !visited[r] { rest.push(r) }
+                r = r + 1
             }
             if rest.is_empty() { break }
-            rga_sort_reading(mut rest)
-            let r = rest.len()
+            rest.sort_by({ x, y =>
+                if nodes[x].seq > nodes[y].seq { return .Less }
+                if nodes[x].seq < nodes[y].seq { return .Greater }
+                if nodes[x].replica > nodes[y].replica { return .Less }
+                if nodes[x].replica < nodes[y].replica { return .Greater }
+                .Equal
+            })
+            let k = rest.len()
             loop {
-                if r == 0 { break }
-                r = r - 1
-                stack.push(clone_rga_node(rest[r]))
+                if k == 0 { break }
+                k = k - 1
+                stack.push(rest[k])
             }
             continue
         }
-        let node = clone_rga_node(stack[stack.len() - 1])
+        let idx = stack[stack.len() - 1]
         stack.truncate(stack.len() - 1)
-        if !visited.insert(dot_key(node.replica, node.seq)) { continue }
-        ordered.push(clone_rga_node(node))
-        let kids = match children.lookup(dot_key(node.replica, node.seq)) {
-            .Some(v) => copy_rga_nodes(v),
-            .None => Vec.new<RgaNode>(),
-        }
-        rga_sort_reading(mut kids)
-        let c = kids.len()
+        if visited[idx] { continue }
+        visited[idx] = true
+        ordered.push(idx)
+        // Children in reading order; push reversed onto the stack.
+        let start = rga_children_start(children, idx)
+        let end = start
         loop {
-            if c == 0 { break }
+            if end >= children.len() { break }
+            if children[end].parent_idx != idx { break }
+            end = end + 1
+        }
+        let c = end
+        loop {
+            if c <= start { break }
             c = c - 1
-            stack.push(clone_rga_node(kids[c]))
+            stack.push(children[c].idx)
         }
     }
     ordered
 }
 
+/// Nodes with GC-compacted dots pruned. The common no-GC case
+/// borrows the stored list instead of cloning every node.
+fn rga_live_nodes(t: RgaText) -> Vec<RgaNode> {
+    if t.gc_ranges.is_empty() {
+        t.nodes
+    } else {
+        prune_rga_nodes(t.nodes, t.gc_ranges)
+    }
+}
+
 fn rga_visible(t: RgaText) -> Vec<RgaNode> {
+    let nodes = rga_live_nodes(t)
     let out = Vec.new<RgaNode>()
-    for n in rga_ordered(t) {
-        if !n.deleted { out.push(clone_rga_node(n)) }
+    for idx in rga_ordered_indices(nodes) {
+        if !nodes[idx].deleted { out.push(clone_rga_node(nodes[idx])) }
     }
     out
 }
 
-/// The visible text.
+/// The visible text. Built through a byte buffer: pushing one
+/// character at a time onto a str copies the whole string each
+/// time, which is quadratic on a 100k-character text.
 pub fn RgaText.text(t: RgaText) -> str {
-    let out = ""
-    for n in rga_visible(t) { out.push(n.value) }
-    out
+    let nodes = rga_live_nodes(t)
+    let bytes = std.bytes.Bytes.with_capacity(nodes.len())
+    for idx in rga_ordered_indices(nodes) {
+        if !nodes[idx].deleted { bytes.push_str(nodes[idx].value) }
+    }
+    let parsed = try bytes.to_str()
+    match parsed { .Ok(v) => v, .Err(_) => "" }
 }
 
 /// Visible character count (Unicode scalar values, not bytes).
-pub fn RgaText.len(t: RgaText) -> u64 { rga_visible(t).len() }
+pub fn RgaText.len(t: RgaText) -> u64 {
+    let nodes = rga_live_nodes(t)
+    let count: u64 = 0
+    for idx in rga_ordered_indices(nodes) {
+        if !nodes[idx].deleted { count = count + 1 }
+    }
+    count
+}
 pub fn RgaText.is_empty(t: RgaText) -> bool { t.len() == 0 }
 pub fn RgaText.node_count(t: RgaText) -> u64 { prune_rga_nodes(t.nodes, t.gc_ranges).len() }
 
@@ -1750,54 +2505,133 @@ pub fn RgaText.tombstone_count(t: RgaText) -> u64 {
 }
 
 pub fn RgaText.gc_range_count(t: RgaText) -> u64 {
-    normalize_ranges(t.gc_ranges).len()
+    t.gc_ranges.len()
 }
 
-/// Observed-max frontier of this state; see Frontier. Note RGA seq
-/// is a Lamport clock, so per-replica seqs have gaps: the frontier
+/// Ack frontier of this state; see Frontier. Note RGA seq is a
+/// Lamport clock, so per-replica seqs have gaps: the frontier
 /// asserts ack through that seq, it is not a contiguous count.
+/// A state with an orphan node -- parent neither present nor
+/// GC-compacted -- is provably partial, so its frontier is empty
+/// (fail closed): acking the orphan's seq would claim earlier
+/// nodes of that replica that never arrived, and delta_since/GC
+/// gated on it would skip them forever. Once the parent merges
+/// in, the frontier is the per-replica maximum again.
 pub fn RgaText.frontier(t: RgaText) -> Frontier {
-    let f = Frontier.new()
-    for n in t.nodes { let _ = f.observe(n.replica, n.seq) }
-    for r in t.gc_ranges { let _ = f.observe(r.replica, r.hi) }
-    f
+    let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    for n in nodes {
+        if n.parent_seq != 0
+            && rga_node_index(nodes, n.parent_replica, n.parent_seq) >= nodes.len()
+            && !ranges_cover(t.gc_ranges, n.parent_replica, n.parent_seq) {
+            return Frontier.new()
+        }
+    }
+    // Canonical nodes/ranges are sorted by replica, so per-replica
+    // maxima come out in frontier order in one linear pass each,
+    // then merge -- no observe-per-node re-sorting.
+    let node_max = Vec.new<CountEntry>()
+    for n in nodes {
+        if node_max.len() > 0 && node_max[node_max.len() - 1].replica == n.replica {
+            node_max[node_max.len() - 1].value = max_u64(node_max[node_max.len() - 1].value, n.seq)
+        } else {
+            node_max.push(CountEntry { replica: n.replica.clone(), value: n.seq })
+        }
+    }
+    let range_max = Vec.new<CountEntry>()
+    for r in t.gc_ranges {
+        if range_max.len() > 0 && range_max[range_max.len() - 1].replica == r.replica {
+            range_max[range_max.len() - 1].value = max_u64(range_max[range_max.len() - 1].value, r.hi)
+        } else {
+            range_max.push(CountEntry { replica: r.replica.clone(), value: r.hi })
+        }
+    }
+    Frontier { entries: merge_counts(node_max, range_max) }
 }
 
-/// Compact deleted *leaf* nodes dominated by a causal-stability
-/// frontier, iterating so a deleted suffix chain collapses in one
-/// call. A deleted node with children is kept: children anchor on
-/// it. Compacted dots move into gc_ranges, so a stale pre-GC state
-/// (even pre-delete) merging back in cannot resurrect the character.
-/// Returns how many nodes were compacted. Frontier over-claiming
-/// acks is a caller bug, as with ORSet.gc; a concurrent insert
-/// anchored on a compacted node that arrives later reads at the
-/// head (orphan rule), which a true ack frontier rules out.
+/// Compact deleted nodes dominated by a causal-stability frontier
+/// whose whole subtree is compacting with them: a deleted suffix
+/// chain collapses in one call, and so does a deleted parent
+/// cycle in crafted state (each node anchors only on another
+/// compacting node). A deleted node with a surviving child is
+/// kept, and so are its deleted ancestors: children anchor on
+/// them, and compacting an ancestor would orphan the survivor to
+/// the head. Compacted dots move into gc_ranges, so a stale
+/// pre-GC state (even pre-delete) merging back in cannot
+/// resurrect the character. Returns how many nodes were
+/// compacted. Frontier over-claiming acks is a caller bug, as
+/// with ORSet.gc; a concurrent insert anchored on a compacted
+/// node that arrives later reads at the head (orphan rule),
+/// which a true ack frontier rules out.
+///
+/// One fixed-point pass, not leaf-at-a-time rescans: candidates
+/// are deleted+dominated nodes; a candidate with a non-candidate
+/// child is blocked, and blocking propagates to candidate
+/// parents. Unblocked candidates compact. O(n log n) for parent
+/// lookups, where the leaf loop was O(n^2) on a deleted chain.
 pub fn RgaText.gc(mut t: RgaText, frontier: Frontier) -> u64 {
-    let compacted: u64 = 0
-    loop {
-        let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
-        let parents = std.Set.new<str>()
-        for n in nodes {
-            if n.parent_seq != 0 {
-                let _ = parents.insert(dot_key(n.parent_replica, n.parent_seq))
-            }
+    // Fail closed cheaply: an empty frontier, or one dominating
+    // no deleted node, compacts nothing -- do not clone/prune the
+    // whole text and index every parent to prove it.
+    if frontier.is_empty() { return 0 }
+    let any_candidate = false
+    for n in t.nodes {
+        if n.deleted && frontier.dominates(n.replica, n.seq)
+            && !ranges_cover(t.gc_ranges, n.replica, n.seq) {
+            any_candidate = true
+            break
         }
-        let ranges = copy_ranges(t.gc_ranges)
-        let round: u64 = 0
-        for n in nodes {
-            if n.deleted
-                && !parents.contains(dot_key(n.replica, n.seq))
-                && frontier.dominates(n.replica, n.seq) {
-                ranges.push(DotRange { replica: n.replica.clone(), lo: n.seq, hi: n.seq })
-                round = round + 1
-            }
-        }
-        if round == 0 { break }
-        compacted = compacted + round
-        t.gc_ranges = normalize_ranges(ranges)
-        t.nodes = prune_rga_nodes(nodes, t.gc_ranges)
     }
-    if compacted > 0 { t.seq = rga_seq_floor(t) }
+    if !any_candidate { return 0 }
+    let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    let sentinel = nodes.len()
+    let candidate = Vec.filled<bool>(sentinel, false)
+    let blocked = Vec.filled<bool>(sentinel, false)
+    let parent_idx = Vec.filled<u64>(sentinel, sentinel)
+    let i: u64 = 0
+    loop {
+        if i >= sentinel { break }
+        candidate[i] = nodes[i].deleted && frontier.dominates(nodes[i].replica, nodes[i].seq)
+        if nodes[i].parent_seq != 0 {
+            parent_idx[i] = rga_node_index(nodes, nodes[i].parent_replica, nodes[i].parent_seq)
+        }
+        i = i + 1
+    }
+    let stack = Vec.new<u64>()
+    let j: u64 = 0
+    loop {
+        if j >= sentinel { break }
+        let parent = parent_idx[j]
+        if !candidate[j] && parent < sentinel && candidate[parent] && !blocked[parent] {
+            blocked[parent] = true
+            stack.push(parent)
+        }
+        j = j + 1
+    }
+    loop {
+        if stack.is_empty() { break }
+        let idx = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let parent = parent_idx[idx]
+        if parent < sentinel && candidate[parent] && !blocked[parent] {
+            blocked[parent] = true
+            stack.push(parent)
+        }
+    }
+    let ranges = copy_ranges(t.gc_ranges)
+    let compacted: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= sentinel { break }
+        if candidate[k] && !blocked[k] {
+            ranges.push(DotRange { replica: nodes[k].replica.clone(), lo: nodes[k].seq, hi: nodes[k].seq })
+            compacted = compacted + 1
+        }
+        k = k + 1
+    }
+    if compacted == 0 { return 0 }
+    t.gc_ranges = normalize_ranges(ranges)
+    t.nodes = prune_rga_nodes(nodes, t.gc_ranges)
+    t.seq = rga_effective_seq(t)
     compacted
 }
 
@@ -1822,17 +2656,17 @@ pub fn RgaText.try_insert(mut t: RgaText, index: u64, text: str) -> Result<u64, 
     if t.nodes.len() > max_entries() || char_count > max_entries() - t.nodes.len() {
         return .Err("rga_text state full")
     }
-    let floor = rga_seq_floor(t)
+    let floor = rga_effective_seq(t)
     if char_count > std.u64.MAX - floor {
         return .Err("rga_text seq exhausted; rotate replica incarnation")
     }
     let parent = if index == 0 { root_dot() } else { dot(visible[index - 1].replica, visible[index - 1].seq) }
     t.seq = floor
-    let next = copy_rga_nodes(t.nodes)
+    let fresh = Vec.new<RgaNode>()
     for c in text.chars() {
         let scalar: u32 = c
         t.seq = t.seq + 1
-        next.push(RgaNode {
+        fresh.push(RgaNode {
             replica: t.replica.clone(),
             seq: t.seq,
             parent_replica: parent.replica.clone(),
@@ -1842,7 +2676,15 @@ pub fn RgaText.try_insert(mut t: RgaText, index: u64, text: str) -> Result<u64, 
         })
         parent = dot(t.replica, t.seq)
     }
-    t.nodes = prune_rga_nodes(next, t.gc_ranges)
+    // Fresh seqs sit above the Lamport floor (hence above every GC
+    // range), and existing nodes are canonical and already pruned,
+    // so appending / linear-merging keeps the invariant with no
+    // copy-and-sort of the whole text per insert.
+    if t.nodes.is_empty() || t.nodes[t.nodes.len() - 1].replica <= t.replica {
+        for n in fresh { t.nodes.push(clone_rga_node(n)) }
+    } else {
+        t.nodes = merge_rga_nodes_sorted(t.nodes, fresh)
+    }
     .Ok(char_count)
 }
 
@@ -1883,39 +2725,68 @@ pub fn RgaText.delete_range(mut t: RgaText, index: u64, count: u64) -> u64 {
         remaining = remaining - 1
     }
     let deleted_count = count - remaining
-    let next = Vec.new<RgaNode>()
-    for n in t.nodes {
-        let gone = n.deleted || target_set.contains(dot_key(n.replica, n.seq))
-        next.push(RgaNode {
-            replica: n.replica.clone(),
-            seq: n.seq,
-            parent_replica: n.parent_replica.clone(),
-            parent_seq: n.parent_seq,
-            value: n.value.clone(),
-            deleted: gone,
-        })
+    // Tombstone in place instead of cloning every node string.
+    for n in mut t.nodes {
+        if target_set.contains(dot_key(n.replica, n.seq)) {
+            n.deleted = true
+        }
     }
-    t.nodes = prune_rga_nodes(next, t.gc_ranges)
+    if !t.gc_ranges.is_empty() {
+        t.nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    }
     deleted_count
 }
 
-pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
-    t.gc_ranges = merge_ranges(t.gc_ranges, other.gc_ranges)
-    let next = copy_rga_nodes(t.nodes)
+/// True when merging `other` into `t` changes no node or range:
+/// every node is present with a winning tuple and a superset
+/// delete flag (or GC-covered), and every range is contained.
+/// Replayed deltas then skip cloning the whole text.
+fn rga_state_dominated(t: RgaText, other: RgaText) -> bool {
+    if !ranges_dominate(t.gc_ranges, other.gc_ranges) { return false }
     for n in other.nodes {
-        next.push(RgaNode {
-            replica: n.replica.clone(),
-            seq: n.seq,
-            parent_replica: n.parent_replica.clone(),
-            parent_seq: n.parent_seq,
-            value: n.value.clone(),
-            deleted: n.deleted,
-        })
+        if ranges_cover(t.gc_ranges, n.replica, n.seq) { continue }
+        let idx = rga_node_index(t.nodes, n.replica, n.seq)
+        if idx >= t.nodes.len() { return false }
+        let held = t.nodes[idx]
+        if n.deleted && !held.deleted { return false }
+        let held_wins = held.parent_replica < n.parent_replica
+            || (held.parent_replica == n.parent_replica && held.parent_seq < n.parent_seq)
+            || (held.parent_replica == n.parent_replica && held.parent_seq == n.parent_seq && held.value <= n.value)
+        if !held_wins { return false }
     }
+    true
+}
+
+pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
+    // A bare u64::MAX Lamport clock with no node/range behind it
+    // (crafted state) must not poison this replica's inserts:
+    // adopt the peer clock only below exhaustion; a genuine
+    // MAX-seq node or range still raises the floor through
+    // rga_seq_floor, and rotating replica recovers (with_replica).
+    let peer_seq = if other.seq == std.u64.MAX { t.seq } else { other.seq }
+    // A fresh incarnation already rotated out of exhaustion
+    // keeps its restart across merges; a replica that only now
+    // merges a MAX floor becomes exhausted until it rotates
+    // explicitly, so insert-position degradation is opt-in.
+    let was_rotated = rga_seq_floor(t) == std.u64.MAX && t.seq < std.u64.MAX
+    if rga_state_dominated(t, other) {
+        t.seq = if was_rotated {
+            rga_effective_seq(t)
+        } else {
+            max_u64(peer_seq, rga_effective_seq(t))
+        }
+        return
+    }
+    t.gc_ranges = merge_ranges(t.gc_ranges, other.gc_ranges)
     // Nodes covered by a compacted range stay deleted even when a
     // stale pre-GC (or pre-delete) state reintroduces them.
-    t.nodes = prune_rga_nodes(next, t.gc_ranges)
-    t.seq = max_u64(other.seq, rga_seq_floor(t))
+    let merged_nodes = merge_rga_nodes_sorted(t.nodes, other.nodes)
+    t.nodes = if t.gc_ranges.is_empty() { merged_nodes } else { prune_rga_nodes(merged_nodes, t.gc_ranges) }
+    t.seq = if was_rotated {
+        rga_effective_seq(t)
+    } else {
+        max_u64(peer_seq, rga_seq_floor(t))
+    }
 }
 
 pub fn RgaText.merged(t: RgaText, other: RgaText) -> RgaText {
@@ -1925,23 +2796,35 @@ pub fn RgaText.merged(t: RgaText, other: RgaText) -> RgaText {
 }
 
 pub fn RgaText.equals(t: RgaText, other: RgaText) -> bool {
-    let left = prune_rga_nodes(t.nodes, t.gc_ranges)
-    let right = prune_rga_nodes(other.nodes, other.gc_ranges)
-    if left.len() != right.len() { return false }
+    if !ranges_equal(t.gc_ranges, other.gc_ranges) { return false }
+    // Prune-aware linear compare over canonical nodes, agreeing
+    // with canonical_json without cloning either side.
     let i: u64 = 0
+    let j: u64 = 0
     loop {
-        if i >= left.len() { break }
-        if left[i].replica != right[i].replica
-            || left[i].seq != right[i].seq
-            || left[i].parent_replica != right[i].parent_replica
-            || left[i].parent_seq != right[i].parent_seq
-            || left[i].value != right[i].value
-            || left[i].deleted != right[i].deleted {
+        loop {
+            if i >= t.nodes.len() { break }
+            if !ranges_cover(t.gc_ranges, t.nodes[i].replica, t.nodes[i].seq) { break }
+            i = i + 1
+        }
+        loop {
+            if j >= other.nodes.len() { break }
+            if !ranges_cover(other.gc_ranges, other.nodes[j].replica, other.nodes[j].seq) { break }
+            j = j + 1
+        }
+        if i >= t.nodes.len() || j >= other.nodes.len() {
+            return i >= t.nodes.len() && j >= other.nodes.len()
+        }
+        let a = t.nodes[i]
+        let b = other.nodes[j]
+        if a.replica != b.replica || a.seq != b.seq
+            || a.parent_replica != b.parent_replica || a.parent_seq != b.parent_seq
+            || a.value != b.value || a.deleted != b.deleted {
             return false
         }
         i = i + 1
+        j = j + 1
     }
-    ranges_equal(t.gc_ranges, other.gc_ranges)
 }
 
 pub fn RgaText.to_json(t: RgaText) -> str {
@@ -1953,7 +2836,30 @@ pub fn RgaText.to_json(t: RgaText) -> str {
 
 pub fn RgaText.try_to_json(t: RgaText) -> Result<str, str> {
     if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
-    .Ok(t.to_json())
+    if t.seq == std.u64.MAX {
+        return .Err("rga_text seq exhausted; rotate replica incarnation")
+    }
+    if t.nodes.len() > max_entries() || !ranges_valid(t.gc_ranges) {
+        return .Err("rga_text state too large to round-trip")
+    }
+    // Refuse before duplicating/pruning/encoding oversized state.
+    let estimate = ranges_json_estimate(t.gc_ranges, 256 + json_escaped_len(t.replica))
+    for n in t.nodes {
+        // Node object fixed keys plus a comma (see wire form).
+        estimate = saturating_add_u64(estimate, 80)
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.parent_replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.value))
+        estimate = saturating_add_u64(estimate, digits_u64(n.seq))
+        estimate = saturating_add_u64(estimate, digits_u64(n.parent_seq))
+        if estimate_too_large(estimate) {
+            return .Err("rga_text state too large to round-trip")
+        }
+    }
+    if estimate_too_large(estimate) {
+        return .Err("rga_text state too large to round-trip")
+    }
+    checked_json(t.to_json())
 }
 
 /// Canonical replicated-state JSON: local replica blanked and seq
@@ -1983,6 +2889,10 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
     let t = match parsed { .Ok(v) => v, .Err(_) => RgaText.new("invalid") }
     if t.version != 1 || t.kind != "rga_text" { return .Err("unsupported rga_text version or kind") }
     if !is_valid_replica_id(t.replica) { return .Err("rga_text replica invalid") }
+    // u64::MAX is the Lamport exhaustion sentinel, as with the
+    // LWW timestamp: a crafted seq at MAX would brick every
+    // insert on any replica merging this state.
+    if t.seq == std.u64.MAX { return .Err("rga_text seq exhausted") }
     if t.nodes.len() > max_entries() { return .Err("rga_text state too large") }
     if !ranges_valid(t.gc_ranges) { return .Err("rga_text gc range invalid") }
     for n in t.nodes {
@@ -2000,7 +2910,1547 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
         }
     }
     t.gc_ranges = normalize_ranges(t.gc_ranges)
-    t.nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
-    t.seq = rga_seq_floor(t)
+    t.nodes = prune_rga_nodes(normalize_rga_nodes(t.nodes), t.gc_ranges)
+    // Heal seq to the Lamport floor, preserving a rotated
+    // incarnation's restart below a MAX floor (rga_effective_seq).
+    t.seq = rga_effective_seq(t)
     .Ok(t)
+}
+
+// ---------- delta sync ----------
+
+// A delta is a sparse state of the same type: applying it is merge.
+// Two ways to cut one:
+//
+// * delta_since(frontier): the peer asserts, through its ack
+//   frontier, that it has applied everything at or below the
+//   frontier (see Membership for how such acks are collected).
+//   The delta carries every add/node/slot above the frontier, plus
+//   ALL live tombstones and GC ranges. Tombstones must ride along
+//   in full: a remove/delete mints no dot of its own, so a frontier
+//   cannot distinguish "acked before the remove" from "acked after
+//   it", and dropping a tombstone for an old dot would leave the
+//   peer showing deleted data. Frontier-gated GC is what shrinks
+//   that part, by folding tombstones into coalesced ranges.
+//   If the frontier over-claims what the peer applied, the delta
+//   under-delivers and replicas diverge until a full-state merge
+//   or an exact delta repairs them; that is a caller bug, exactly
+//   like over-claiming acks for GC, and the tests pin it down.
+//
+// * delta_since_state(peer): exact set difference against the
+//   peer's actual state, no ack assertion needed. It omits
+//   tombstones and ranges the peer already has (or has compacted
+//   into ranges covering them), so it is the smallest correct
+//   delta, at the cost of the sender holding (or being sent) the
+//   peer state to diff against. An exact delta is cut for that
+//   one peer: relaying it to a third replica that lacks the
+//   omitted tombstones can resurrect deleted data there until a
+//   fuller state arrives. Cut a fresh delta per peer.
+//
+// Either way: peer.apply_delta(delta) reaches the same replicated
+// state as peer.merge(sender) -- canonical_json equal -- provided
+// the frontier assertion holds for delta_since. Deltas are plain
+// states, so to_json/from_json ship them and apply_delta is
+// idempotent: shipping the same delta twice changes nothing.
+// A frontier is a per-document, per-type assertion (slot value,
+// timestamp, or dot seq depending on the type): never reuse one
+// document's or type's frontier for another.
+
+fn counts_delta_since(entries: Vec<CountEntry>, frontier: Frontier) -> Vec<CountEntry> {
+    let out = Vec.new<CountEntry>()
+    for e in entries {
+        if e.value > frontier.get(e.replica) {
+            out.push(CountEntry { replica: e.replica.clone(), value: e.value })
+        }
+    }
+    out
+}
+
+fn counts_delta_since_state(entries: Vec<CountEntry>, peer: Vec<CountEntry>) -> Vec<CountEntry> {
+    let out = Vec.new<CountEntry>()
+    for e in entries {
+        if e.value > counts_for(peer, e.replica) {
+            out.push(CountEntry { replica: e.replica.clone(), value: e.value })
+        }
+    }
+    out
+}
+
+/// Ranges in `a` not already covered by peer ranges `b`: a range
+/// the peer holds as part of a wider coalesced range is omitted,
+/// not just a verbatim match. A range the peer covers only
+/// partially still ships whole; applying it is idempotent and
+/// only prunes tombstoned dots. Both lists are canonical, so one
+/// sweep with a peer pointer decides coverage.
+fn ranges_not_in(a: Vec<DotRange>, b: Vec<DotRange>) -> Vec<DotRange> {
+    let out = Vec.new<DotRange>()
+    let j: u64 = 0
+    for r in a {
+        loop {
+            if j >= b.len() { break }
+            if b[j].replica < r.replica
+                || (b[j].replica == r.replica && b[j].hi < r.lo) {
+                j = j + 1
+            } else {
+                break
+            }
+        }
+        let covered = j < b.len()
+            && b[j].replica == r.replica
+            && b[j].lo <= r.lo
+            && r.hi <= b[j].hi
+        if !covered {
+            out.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+        }
+    }
+    out
+}
+
+fn or_delta_entries(entries: Vec<OrEntry>, frontier: Frontier) -> Vec<OrEntry> {
+    let out = Vec.new<OrEntry>()
+    for e in entries {
+        if e.seq > frontier.get(e.replica) {
+            out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+        }
+    }
+    out
+}
+
+/// Entries the peer lacks, plus entries that win the same-dot
+/// tie-break against the peer's copy: a dot seen with two values
+/// (replica-id collision or crafted state) merges to the smaller
+/// value, so keying the diff by dot alone would omit the winning
+/// entry and the peer would never converge. Entries the peer has
+/// already GC-compacted into a range are omitted: applying them
+/// would only be pruned by that range.
+fn or_delta_entries_state(entries: Vec<OrEntry>, peer: Vec<OrEntry>, peer_ranges: Vec<DotRange>) -> Vec<OrEntry> {
+    let held = std.Map.new<str, str>()
+    for e in peer { held.insert(dot_key(e.replica, e.seq), e.value.clone()) }
+    let out = Vec.new<OrEntry>()
+    for e in entries {
+        if ranges_cover(peer_ranges, e.replica, e.seq) { continue }
+        let theirs = held.lookup(dot_key(e.replica, e.seq))
+        if theirs is .None {
+            out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+        } else {
+            let peer_value = match theirs { .Some(v) => v, .None => e.value.clone() }
+            if e.value < peer_value {
+                out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+            }
+        }
+    }
+    out
+}
+
+/// Tombstone dots the peer lacks and has not GC-compacted into a
+/// covering range.
+fn dots_not_in(dots: Vec<Dot>, peer: Vec<Dot>, peer_ranges: Vec<DotRange>) -> Vec<Dot> {
+    let held = tombstone_set(peer)
+    let out = Vec.new<Dot>()
+    for d in dots {
+        if !held.contains(dot_key(d.replica, d.seq))
+            && !ranges_cover(peer_ranges, d.replica, d.seq) {
+            out.push(dot(d.replica, d.seq))
+        }
+    }
+    out
+}
+
+/// Slots the peer has not acked. The frontier entry for a replica
+/// is the slot value the peer acked applying.
+pub fn GCounter.delta_since(c: GCounter, frontier: Frontier) -> GCounter {
+    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since(c.counts, frontier) }
+}
+
+pub fn GCounter.delta_since_state(c: GCounter, peer: GCounter) -> GCounter {
+    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since_state(c.counts, peer.counts) }
+}
+
+pub fn GCounter.apply_delta(mut c: GCounter, delta: GCounter) { c.merge(delta) }
+
+/// Positive slots above the ack frontier, plus the negative half
+/// in full. One frontier entry per replica cannot encode both
+/// halves: gating the negative half on the positive ack would
+/// silently drop decrements the peer never saw (peer acked
+/// positive a=10, negative a=3 unseen, delta empty). Like
+/// tombstones, the half the frontier cannot prove rides whole;
+/// slots are per-replica, so this stays O(replicas). Use
+/// delta_since_state for the exact two-sided difference.
+pub fn PNCounter.delta_since(c: PNCounter, frontier: Frontier) -> PNCounter {
+    PNCounter {
+        version: 1,
+        kind: "pn_counter",
+        replica: c.replica.clone(),
+        positive: counts_delta_since(c.positive, frontier),
+        negative: copy_counts(c.negative),
+    }
+}
+
+pub fn PNCounter.delta_since_state(c: PNCounter, peer: PNCounter) -> PNCounter {
+    PNCounter {
+        version: 1,
+        kind: "pn_counter",
+        replica: c.replica.clone(),
+        positive: counts_delta_since_state(c.positive, peer.positive),
+        negative: counts_delta_since_state(c.negative, peer.negative),
+    }
+}
+
+pub fn PNCounter.apply_delta(mut c: PNCounter, delta: PNCounter) { c.merge(delta) }
+
+/// The current write, unless the peer acked a strictly later
+/// timestamp from this writer. Equality still ships: the peer may
+/// hold the losing value of a same-timestamp tie, and only the
+/// write itself settles it.
+pub fn LWWRegister.delta_since(r: LWWRegister, frontier: Frontier) -> LWWRegister {
+    if r.is_set() && r.timestamp >= frontier.get(r.writer) {
+        return r.duplicate()
+    }
+    LWWRegister.new(r.replica)
+}
+
+/// The current write when it beats the peer's, else an unset delta.
+pub fn LWWRegister.delta_since_state(r: LWWRegister, peer: LWWRegister) -> LWWRegister {
+    if r.is_set() && (!peer.is_set() || lww_wins(peer, r.value, r.timestamp, r.writer)) {
+        return r.duplicate()
+    }
+    LWWRegister.new(r.replica)
+}
+
+pub fn LWWRegister.apply_delta(mut r: LWWRegister, delta: LWWRegister) { r.merge(delta) }
+
+/// Adds above the ack frontier, plus every live tombstone and GC
+/// range (see the section note for why tombstones ride in full).
+pub fn ORSet.delta_since(s: ORSet, frontier: Frontier) -> ORSet {
+    ORSet {
+        version: 1,
+        kind: "or_set",
+        replica: s.replica.clone(),
+        seq: s.seq,
+        adds: or_delta_entries(s.adds, frontier),
+        removes: copy_dots(s.removes),
+        gc_ranges: copy_ranges(s.gc_ranges),
+    }
+}
+
+/// Exact difference: adds, tombstones, and ranges the peer lacks.
+pub fn ORSet.delta_since_state(s: ORSet, peer: ORSet) -> ORSet {
+    ORSet {
+        version: 1,
+        kind: "or_set",
+        replica: s.replica.clone(),
+        seq: s.seq,
+        adds: or_delta_entries_state(s.adds, peer.adds, peer.gc_ranges),
+        removes: dots_not_in(s.removes, peer.removes, peer.gc_ranges),
+        gc_ranges: ranges_not_in(s.gc_ranges, peer.gc_ranges),
+    }
+}
+
+pub fn ORSet.apply_delta(mut s: ORSet, delta: ORSet) { s.merge(delta) }
+
+pub fn MVRegister.delta_since(r: MVRegister, frontier: Frontier) -> MVRegister {
+    MVRegister {
+        version: 1,
+        kind: "mv_register",
+        replica: r.replica.clone(),
+        seq: r.seq,
+        entries: or_delta_entries(r.entries, frontier),
+        removes: copy_dots(r.removes),
+        gc_ranges: copy_ranges(r.gc_ranges),
+    }
+}
+
+pub fn MVRegister.delta_since_state(r: MVRegister, peer: MVRegister) -> MVRegister {
+    MVRegister {
+        version: 1,
+        kind: "mv_register",
+        replica: r.replica.clone(),
+        seq: r.seq,
+        entries: or_delta_entries_state(r.entries, peer.entries, peer.gc_ranges),
+        removes: dots_not_in(r.removes, peer.removes, peer.gc_ranges),
+        gc_ranges: ranges_not_in(r.gc_ranges, peer.gc_ranges),
+    }
+}
+
+pub fn MVRegister.apply_delta(mut r: MVRegister, delta: MVRegister) { r.merge(delta) }
+
+/// Nodes above the ack frontier, plus every deleted node and GC
+/// range: a delete mints no dot, so the frontier alone cannot
+/// prove the peer saw it. Note RGA seq is a Lamport clock with
+/// gaps; the frontier asserts the peer applied every node of that
+/// replica at or below the acked seq.
+pub fn RgaText.delta_since(t: RgaText, frontier: Frontier) -> RgaText {
+    let nodes = Vec.new<RgaNode>()
+    for n in t.nodes {
+        if n.seq > frontier.get(n.replica) || n.deleted {
+            nodes.push(clone_rga_node(n))
+        }
+    }
+    RgaText {
+        version: 1,
+        kind: "rga_text",
+        replica: t.replica.clone(),
+        seq: t.seq,
+        nodes: nodes,
+        gc_ranges: copy_ranges(t.gc_ranges),
+    }
+}
+
+/// Exact difference: nodes the peer lacks, nodes whose delete the
+/// peer has not seen, and nodes that win the deterministic
+/// same-dot tie-break against the peer's copy. Nodes the peer has
+/// GC-compacted into a covering range are omitted.
+pub fn RgaText.delta_since_state(t: RgaText, peer: RgaText) -> RgaText {
+    let held = std.Map.new<str, RgaNode>()
+    for n in peer.nodes {
+        held.insert(dot_key(n.replica, n.seq), clone_rga_node(n))
+    }
+    let nodes = Vec.new<RgaNode>()
+    for n in t.nodes {
+        if ranges_cover(peer.gc_ranges, n.replica, n.seq) { continue }
+        let theirs = held.lookup(dot_key(n.replica, n.seq))
+        if theirs is .None {
+            nodes.push(clone_rga_node(n))
+        } else {
+            let other = match theirs { .Some(v) => v, .None => clone_rga_node(n) }
+            let wins_tie = n.parent_replica < other.parent_replica
+                || (n.parent_replica == other.parent_replica && n.parent_seq < other.parent_seq)
+                || (n.parent_replica == other.parent_replica && n.parent_seq == other.parent_seq && n.value < other.value)
+            if (n.deleted && !other.deleted) || wins_tie {
+                nodes.push(clone_rga_node(n))
+            }
+        }
+    }
+    RgaText {
+        version: 1,
+        kind: "rga_text",
+        replica: t.replica.clone(),
+        seq: t.seq,
+        nodes: nodes,
+        gc_ranges: ranges_not_in(t.gc_ranges, peer.gc_ranges),
+    }
+}
+
+pub fn RgaText.apply_delta(mut t: RgaText, delta: RgaText) { t.merge(delta) }
+
+// ---------- membership, leases, and ack frontiers ----------
+
+// The membership layer that supplies honest frontiers for delta
+// sync and tombstone GC. One coordinator (or an external consensus
+// / config system replicating this value) holds a Membership;
+// members join under a lease, renew it, and ack the frontier they
+// have applied. Times are caller-supplied in one fixed unit
+// (seconds, milliseconds, a logical clock): this package reads no
+// clock, so lease expiry is only as trustworthy as the caller's
+// `now`, and members with skewed clocks must pad their leases.
+// The view does defend against its own clock going backwards:
+// every method taking `now` latches a high-water mark (last_now,
+// persisted in JSON) and evaluates leases at max(now, last_now),
+// so a member once observed expired cannot be resurrected --
+// ack, write fence, and stable_frontier included -- by a later
+// call with a regressed clock. Those methods therefore take the
+// view mutably. A far-future `now` still freezes the view at
+// that time until real time catches up: fail closed, not open.
+//
+// Safety rules, all fail-closed:
+// * Only a member whose lease is live at `now` may write
+//   (can_write / fence), renew, or ack. An expired member's ack is
+//   rejected, never counted, and does not resurrect its lease; it
+//   must rejoin -- which resets its ack -- and resync before
+//   writing again.
+// * stable_frontier(now) is the minimum ack over live members, and
+//   only acks made in the current ack round count. The coordinator
+//   begins a round after broadcasting new state; a member acking
+//   in that round asserts it applied that broadcast, tombstones
+//   included. An ack from before a remove existed therefore cannot
+//   authorize GC of that remove, and a live member that has not
+//   acked this round blocks the frontier entirely. With no live
+//   members, or no round begun, the frontier is empty: no GC.
+// * Expired members stop blocking the frontier (that is the point
+//   of a lease: a dead member must not stall GC forever), and
+//   prune_expired removes them. Their stale state merging back in
+//   still cannot resurrect GC'd data -- gc_ranges prune it -- but
+//   a returning member must rejoin and resync, not write from
+//   stale state.
+// * epoch fences stale writers: it bumps on every join, leave, and
+//   prune. A writer holds fence(replica, now) and presents it with
+//   its writes; validate_fence rejects an old epoch or an expired
+//   lease, so a partitioned writer that missed a membership change
+//   is refused instead of minting dots under a dead view.
+// * adopt() takes a strictly newer epoch wholesale and rejects
+//   stale or equal epochs, an exhausted (u64::MAX) epoch --
+//   adopting it would brick the view, since no join/leave/prune
+//   could ever bump past it -- and views failing the same
+//   validation from_json applies. The adopted clock never moves
+//   backwards either: last_now keeps the maximum of both views.
+//   That is view transfer, not consensus:
+//   two coordinators minting the same epoch concurrently is a
+//   split brain this type does not solve; run one coordinator or
+//   replicate Membership through real consensus.
+
+/// One member: replica id, lease expiry (live while now < expiry),
+/// and the frontier it acked in ack_round.
+@derive(std.Json)
+pub struct Member {
+    pub replica: str
+    pub lease_expires_at: u64
+    pub ack_round: u64
+    ack: Frontier
+}
+
+pub fn Member.ack(m: Member) -> Frontier { m.ack.duplicate() }
+
+fn clone_member(m: Member) -> Member {
+    Member {
+        replica: m.replica.clone(),
+        lease_expires_at: m.lease_expires_at,
+        ack_round: m.ack_round,
+        ack: m.ack.duplicate(),
+    }
+}
+
+fn copy_members(members: Vec<Member>) -> Vec<Member> {
+    let out = Vec.new<Member>()
+    for m in members { out.push(clone_member(m)) }
+    out
+}
+
+/// Upper bound on members in one view; joins past it fail closed.
+pub fn max_members() -> u64 { 10000 }
+
+@derive(std.Json)
+pub struct Membership {
+    version: u64
+    kind: str
+    epoch: u64
+    ack_round: u64
+    // High-water mark of observed `now` (clock-regression latch).
+    // Option + omit_empty so pre-latch JSON without the field
+    // still decodes (as 0) and old readers ignore it as an
+    // unknown field.
+    @std.Json(omit_empty)
+    last_now: Option<u64>
+    members: Vec<Member>
+}
+
+pub fn Membership.new() -> Membership {
+    Membership { version: 1, kind: "membership", epoch: 1, ack_round: 0, last_now: .None, members: Vec.new<Member>() }
+}
+
+/// Start a view at a known epoch (e.g. restored from config).
+/// Epoch 0 is reserved as "no view" and rejected.
+pub fn Membership.try_new(epoch: u64) -> Result<Membership, str> {
+    if epoch == 0 { return .Err("membership epoch must be at least 1") }
+    .Ok(Membership { version: 1, kind: "membership", epoch: epoch, ack_round: 0, last_now: .None, members: Vec.new<Member>() })
+}
+
+pub fn Membership.epoch(m: Membership) -> u64 { m.epoch }
+pub fn Membership.ack_round(m: Membership) -> u64 { m.ack_round }
+
+/// Highest `now` this view has observed; lease evaluation never
+/// uses a time before it (see the section note).
+pub fn Membership.last_now(m: Membership) -> u64 {
+    match m.last_now { .Some(v) => v, .None => 0 }
+}
+
+/// Latch a clock observation and return the effective now:
+/// max(now, last_now). Every `now`-taking method calls this, so
+/// time inside one view is monotonic even if the caller's clock
+/// regresses.
+pub fn Membership.observe_time(mut m: Membership, now: u64) -> u64 {
+    let effective = max_u64(now, m.last_now())
+    if effective > 0 { m.last_now = .Some(effective) }
+    effective
+}
+pub fn Membership.member_count(m: Membership) -> u64 { m.members.len() }
+
+pub fn Membership.duplicate(m: Membership) -> Membership {
+    Membership {
+        version: 1,
+        kind: "membership",
+        epoch: m.epoch,
+        ack_round: m.ack_round,
+        last_now: m.last_now,
+        members: copy_members(m.members),
+    }
+}
+
+/// Index of `replica` in the sorted member list, or
+/// members.len() when absent. Binary search: a linear scan made
+/// every join/ack/fence check O(members), so building a
+/// 10k-member view was quadratic before any ack was stored.
+fn member_index(m: Membership, replica: str) -> u64 {
+    let lo: u64 = 0
+    let hi = m.members.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if m.members[mid].replica < replica {
+            lo = mid + 1
+        } else if m.members[mid].replica > replica {
+            hi = mid
+        } else {
+            return mid
+        }
+    }
+    m.members.len()
+}
+
+/// First index whose replica is >= `replica` (join insert point).
+fn member_lower_bound(m: Membership, replica: str) -> u64 {
+    let lo: u64 = 0
+    let hi = m.members.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if m.members[mid].replica < replica {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Upper-bound JSON size estimate for a view, ack frontiers
+/// included, with early exit past max_json_len. try_to_json and
+/// adopt use it to refuse a view whose encoded form could never
+/// round-trip, before cloning/sorting/encoding it.
+fn membership_json_estimate(m: Membership) -> u64 {
+    let total: u64 = 256
+    for member in m.members {
+        total = saturating_add_u64(total, 128)
+        total = saturating_add_u64(total, json_escaped_len(member.replica))
+        total = saturating_add_u64(total, digits_u64(member.lease_expires_at))
+        total = saturating_add_u64(total, digits_u64(member.ack_round))
+        total = counts_json_estimate(member.ack.entries, total)
+        if estimate_too_large(total) { return total }
+    }
+    total
+}
+
+fn lease_expiry(now: u64, ttl: u64) -> Result<u64, str> {
+    if ttl == 0 { return .Err("lease ttl must be positive") }
+    if ttl > std.u64.MAX - now { return .Err("lease expiry overflow") }
+    .Ok(now + ttl)
+}
+
+fn bump_epoch(mut m: Membership) -> bool {
+    if m.epoch == std.u64.MAX { return false }
+    m.epoch = m.epoch + 1
+    true
+}
+
+/// Join, or renew in place. Joining while the lease is live is a
+/// renewal: lease extends (never shrinks), ack is kept, epoch is
+/// unchanged. Joining after expiry, or for the first time, resets
+/// the ack, bumps the epoch, and the member must resync and ack in
+/// the current round before it stops blocking stable_frontier.
+/// Returns the lease expiry.
+pub fn Membership.join(mut m: Membership, replica: str, now: u64, ttl: u64) -> Result<u64, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    // Validate expiry against the effective now before latching,
+    // so a rejected far-future join cannot freeze the view clock.
+    let effective = max_u64(now, m.last_now())
+    let expiry = lease_expiry(effective, ttl)
+    if expiry is .Err(e) { return .Err(e.clone()) }
+    let expires = match expiry { .Ok(v) => v, .Err(_) => 0 }
+    let idx = member_index(m, replica)
+    if idx < m.members.len() {
+        if m.members[idx].lease_expires_at > effective {
+            let _ = m.observe_time(effective)
+            if expires > m.members[idx].lease_expires_at {
+                m.members[idx].lease_expires_at = expires
+            }
+            return .Ok(m.members[idx].lease_expires_at)
+        }
+        // Every rejection is decided before latching: a rejected
+        // far-future join must not freeze the view clock.
+        if m.epoch == std.u64.MAX { return .Err("membership epoch exhausted") }
+        let _ = m.observe_time(effective)
+        m.members[idx].lease_expires_at = expires
+        m.members[idx].ack = Frontier.new()
+        m.members[idx].ack_round = 0
+        let _ = bump_epoch(mut m)
+        return .Ok(expires)
+    }
+    if m.members.len() >= max_members() { return .Err("membership full") }
+    if m.epoch == std.u64.MAX { return .Err("membership epoch exhausted") }
+    let _ = m.observe_time(effective)
+    let member = Member {
+        replica: replica.clone(),
+        lease_expires_at: expires,
+        ack_round: 0,
+        ack: Frontier.new(),
+    }
+    // Insert keeping members sorted by replica, without cloning
+    // every existing member and ack frontier per join.
+    let at = member_lower_bound(m, replica)
+    let inserted = try m.members.insert(at, member)
+    if inserted is .Err(_) { return .Err("membership join insert failed") }
+    let _ = bump_epoch(mut m)
+    .Ok(expires)
+}
+
+/// Remove a member and bump the epoch, fencing its writers.
+/// Returns false when the replica is not a member (or the epoch is
+/// exhausted, in which case nothing changes).
+pub fn Membership.leave(mut m: Membership, replica: str) -> bool {
+    let idx = member_index(m, replica)
+    if idx >= m.members.len() { return false }
+    if m.epoch == std.u64.MAX { return false }
+    let next = Vec.new<Member>()
+    let i: u64 = 0
+    loop {
+        if i >= m.members.len() { break }
+        if i != idx { next.push(clone_member(m.members[i])) }
+        i = i + 1
+    }
+    m.members = next
+    bump_epoch(mut m)
+}
+
+/// Extend a live lease. An expired or unknown member cannot renew:
+/// it must rejoin (ack reset, epoch bump) and resync.
+pub fn Membership.renew(mut m: Membership, replica: str, now: u64, ttl: u64) -> Result<u64, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    // Validate expiry against the effective now before latching,
+    // so a rejected far-future join cannot freeze the view clock.
+    let effective = max_u64(now, m.last_now())
+    let expiry = lease_expiry(effective, ttl)
+    if expiry is .Err(e) { return .Err(e.clone()) }
+    let expires = match expiry { .Ok(v) => v, .Err(_) => 0 }
+    let idx = member_index(m, replica)
+    // Rejections decided before latching, as in join: a rejected
+    // far-future renew (unknown member, or lease already expired
+    // at the claimed now) must not freeze the view clock and
+    // expire every live lease with it.
+    if idx >= m.members.len() { return .Err("not a member; join first") }
+    if m.members[idx].lease_expires_at <= effective {
+        return .Err("lease expired; rejoin and resync")
+    }
+    let _ = m.observe_time(effective)
+    if expires > m.members[idx].lease_expires_at {
+        m.members[idx].lease_expires_at = expires
+    }
+    .Ok(m.members[idx].lease_expires_at)
+}
+
+pub fn Membership.is_member(m: Membership, replica: str) -> bool {
+    member_index(m, replica) < m.members.len()
+}
+
+/// Live lease at `now` (latched, see observe_time): the only
+/// state in which a member may write, renew, or ack.
+pub fn Membership.is_active(mut m: Membership, replica: str, now: u64) -> bool {
+    // A check for an unknown replica is a rejected call: it must
+    // not latch a far-future `now` and expire every live lease,
+    // the same rule join/renew/ack rejections follow. Observing
+    // a known member's expiry still latches, so a regressed
+    // clock cannot resurrect it.
+    let idx = member_index(m, replica)
+    if idx >= m.members.len() { return false }
+    let effective = m.observe_time(now)
+    m.members[idx].lease_expires_at > effective
+}
+
+pub fn Membership.can_write(mut m: Membership, replica: str, now: u64) -> bool {
+    m.is_active(replica, now)
+}
+
+/// Live members at `now` (latched), sorted by replica id.
+pub fn Membership.active_members(mut m: Membership, now: u64) -> Vec<str> {
+    let effective = m.observe_time(now)
+    let out = Vec.new<str>()
+    for member in m.members {
+        if member.lease_expires_at > effective {
+            out.push(member.replica.clone())
+        }
+    }
+    out
+}
+
+/// The fencing token for a live member: the current epoch. A
+/// writer presents it with its writes; any membership change (or
+/// its own lease expiring) invalidates it.
+pub fn Membership.fence(mut m: Membership, replica: str, now: u64) -> Result<u64, str> {
+    if !m.is_active(replica, now) { return .Err("member not active; join or renew first") }
+    .Ok(m.epoch)
+}
+
+pub fn Membership.validate_fence(mut m: Membership, replica: str, epoch: u64, now: u64) -> bool {
+    // A stale/replayed fence token is rejected before latching:
+    // presenting an old epoch at a far-future `now` must not
+    // freeze the view clock for the legitimate writers.
+    if epoch != m.epoch { return false }
+    m.is_active(replica, now)
+}
+
+/// Begin an ack round, e.g. after broadcasting new state. Acks
+/// from earlier rounds stop counting toward stable_frontier until
+/// each live member acks again in this round. Returns the round.
+pub fn Membership.begin_ack_round(mut m: Membership) -> Result<u64, str> {
+    if m.ack_round == std.u64.MAX { return .Err("ack round exhausted") }
+    m.ack_round = m.ack_round + 1
+    .Ok(m.ack_round)
+}
+
+/// Ack in the current round: the member asserts it applied state
+/// at least through `frontier`, tombstones included. The first ack
+/// in a round replaces the previous round's ack (a fresh
+/// assertion, never merged with a stale one); further acks in the
+/// same round merge, so an ack never regresses within a round.
+/// Rejected -- false, nothing recorded -- for an unknown or
+/// expired member, or when no round has begun.
+pub fn Membership.ack(mut m: Membership, replica: str, frontier: Frontier, now: u64) -> bool {
+    m.ack_in_round(replica, frontier, now, m.ack_round)
+}
+
+/// ack() with an explicit round, for acks arriving over the wire:
+/// a stale-round ack is rejected instead of counted.
+pub fn Membership.ack_in_round(mut m: Membership, replica: str, frontier: Frontier, now: u64, round: u64) -> bool {
+    if m.ack_round == 0 || round != m.ack_round { return false }
+    let idx = member_index(m, replica)
+    if idx >= m.members.len() { return false }
+    // The stored ack must stay decodable: an ack frontier past
+    // max_entries (or same-round acks merging past it) would make
+    // the whole view's JSON reject on from_json. Malformed acks
+    // are rejected before latching, as in join/renew.
+    if !frontier_entries_valid(frontier.entries) { return false }
+    let merged_ack = if m.members[idx].ack_round == round {
+        m.members[idx].ack.merged(frontier)
+    } else {
+        frontier.duplicate()
+    }
+    if merged_ack.entries.len() > max_entries() { return false }
+    // Latch even when the ack is then rejected as expired: the
+    // time observation sticks, so a regressed clock cannot make
+    // the same ack acceptable later.
+    let effective = m.observe_time(now)
+    if m.members[idx].lease_expires_at <= effective { return false }
+    m.members[idx].ack = merged_ack
+    m.members[idx].ack_round = round
+    true
+}
+
+/// The frontier every live member has acked in the current round:
+/// the safe input to gc() and the assertion behind delta_since.
+/// Empty -- GC and delta both fail closed to full state -- when no
+/// round has begun, no member is live, or any live member has not
+/// acked this round. Expired members do not block it.
+pub fn Membership.stable_frontier(mut m: Membership, now: u64) -> Frontier {
+    let effective = m.observe_time(now)
+    if m.ack_round == 0 { return Frontier.new() }
+    let acks = Vec.new<Frontier>()
+    for member in m.members {
+        if member.lease_expires_at > effective {
+            if member.ack_round == m.ack_round {
+                acks.push(member.ack.duplicate())
+            } else {
+                acks.push(Frontier.new())
+            }
+        }
+    }
+    if acks.is_empty() { return Frontier.new() }
+    Frontier.minimum(acks)
+}
+
+/// Remove every expired member, bumping the epoch (fencing their
+/// writers) when anyone was removed. Returns how many were pruned.
+pub fn Membership.prune_expired(mut m: Membership, now: u64) -> u64 {
+    // Decide against the effective now before latching: a prune
+    // that removes nobody (or cannot bump an exhausted epoch) is
+    // a rejected/no-op call and must not freeze the view clock
+    // at a far-future `now`. A prune that does remove members
+    // latches, so the pruned leases stay expired.
+    let effective = max_u64(now, m.last_now())
+    let kept = Vec.new<Member>()
+    let pruned: u64 = 0
+    for member in m.members {
+        if member.lease_expires_at > effective {
+            kept.push(clone_member(member))
+        } else {
+            pruned = pruned + 1
+        }
+    }
+    if pruned == 0 { return 0 }
+    if m.epoch == std.u64.MAX { return 0 }
+    let _ = m.observe_time(effective)
+    m.members = kept
+    let _ = bump_epoch(mut m)
+    pruned
+}
+
+/// Structural validation shared by from_json and adopt: the same
+/// checks a decoded view must pass, so a hand-assembled or
+/// crafted view cannot enter through adopt either. Returns the
+/// members sorted by replica, or None when invalid.
+fn membership_members_valid(m: Membership) -> Option<Vec<Member>> {
+    if m.epoch == 0 || m.members.len() > max_members() { return .None }
+    // A latched clock at u64::MAX is a bricked view: no lease can
+    // be live at MAX and no join can compute an expiry past it.
+    // Crafted JSON / an adopted view carrying it is rejected, as
+    // with an exhausted epoch in adopt.
+    if m.last_now() == std.u64.MAX { return .None }
+    for member in m.members {
+        if !is_valid_replica_id(member.replica)
+            || member.lease_expires_at == 0
+            || member.ack_round > m.ack_round
+            || !frontier_entries_valid(member.ack.entries) {
+            return .None
+        }
+    }
+    let sorted = copy_members(m.members)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        .Equal
+    })
+    let i: u64 = 1
+    loop {
+        if i >= sorted.len() { break }
+        if sorted[i - 1].replica == sorted[i].replica { return .None }
+        i = i + 1
+    }
+    for member in mut sorted {
+        member.ack.entries = normalize_counts(member.ack.entries)
+    }
+    .Some(sorted)
+}
+
+/// Take a strictly newer view wholesale. Stale or equal epochs, an
+/// exhausted u64::MAX epoch, and structurally invalid views are
+/// rejected (false, nothing changes): view transfer, not
+/// consensus. The clock latch never regresses across adoption.
+pub fn Membership.adopt(mut m: Membership, other: Membership) -> bool {
+    if other.epoch <= m.epoch || other.epoch == std.u64.MAX { return false }
+    // A view whose ack frontiers could never round-trip as JSON
+    // is refused before cloning/sorting it into this view.
+    if estimate_too_large(membership_json_estimate(other)) { return false }
+    let members = membership_members_valid(other)
+    if members is .None { return false }
+    m.epoch = other.epoch
+    m.ack_round = other.ack_round
+    let latched = max_u64(m.last_now(), other.last_now())
+    if latched > 0 { m.last_now = .Some(latched) }
+    m.members = match members { .Some(v) => v, .None => Vec.new<Member>() }
+    true
+}
+
+pub fn Membership.equals(m: Membership, other: Membership) -> bool {
+    if m.epoch != other.epoch || m.ack_round != other.ack_round { return false }
+    if m.last_now() != other.last_now() { return false }
+    if m.members.len() != other.members.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= m.members.len() { break }
+        let a = m.members[i]
+        let b = other.members[i]
+        if a.replica != b.replica
+            || a.lease_expires_at != b.lease_expires_at
+            || a.ack_round != b.ack_round
+            || !a.ack.equals(b.ack) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn Membership.to_json(m: Membership) -> str {
+    std.json.encode(m.duplicate())
+}
+
+/// Err instead of emitting JSON that from_json would reject:
+/// structurally invalid view, or an encoded form past
+/// max_json_len (many members with wide ack frontiers).
+pub fn Membership.try_to_json(m: Membership) -> Result<str, str> {
+    if estimate_too_large(membership_json_estimate(m)) {
+        return .Err("membership JSON too large to round-trip")
+    }
+    // Linear validation over the canonical in-memory view
+    // (members sorted, ack entries canonical) instead of
+    // cloning and re-sorting the whole view to check it.
+    if m.epoch == 0 || m.members.len() > max_members()
+        || m.last_now() == std.u64.MAX {
+        return .Err("membership member or ack invalid")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= m.members.len() { break }
+        let member = m.members[i]
+        if !is_valid_replica_id(member.replica)
+            || member.lease_expires_at == 0
+            || member.ack_round > m.ack_round
+            || !frontier_entries_valid(member.ack.entries) {
+            return .Err("membership member or ack invalid")
+        }
+        if i > 0 && m.members[i - 1].replica >= member.replica {
+            return .Err("membership member or ack invalid")
+        }
+        i = i + 1
+    }
+    checked_json(m.to_json())
+}
+
+pub fn Membership.from_json(json: str) -> Result<Membership, str> {
+    if json_too_large(json) { return .Err("membership JSON too large") }
+    let parsed = try std.json.decode<Membership>(json)
+    if parsed is .Err(_) { return .Err("invalid membership JSON") }
+    let m = match parsed { .Ok(v) => v, .Err(_) => Membership.new() }
+    if m.version != 1 || m.kind != "membership" {
+        return .Err("unsupported membership version or kind")
+    }
+    if m.epoch == 0 { return .Err("membership epoch must be at least 1") }
+    if m.members.len() > max_members() { return .Err("membership too large") }
+    // Canonical form: sorted by replica, duplicates and crafted
+    // member/ack shapes rejected (see membership_members_valid).
+    let members = membership_members_valid(m)
+    if members is .None { return .Err("membership member or ack invalid") }
+    m.members = match members { .Some(v) => v, .None => Vec.new<Member>() }
+    .Ok(m)
+}
+
+// ---------- optional signed-state envelope (HMAC-SHA256) ----------
+//
+// The merge/from_json/ack paths above are unauthenticated by design:
+// a crafted GC range, a tombstone for a dot the sender never
+// observed, an LWW write claiming another writer, and a lying ack
+// frontier are all well-formed state, indistinguishable from honest
+// state without a key. Bounded validation (size caps, drift bound,
+// MAX sentinels) only limits the blast radius; it is NOT
+// authentication, and nothing here claims otherwise.
+//
+// This envelope is the opt-in authenticated transport for peers that
+// share a secret: HMAC-SHA256 (std.crypto.hmac_sha256, no new
+// dependency) over a domain-separated, length-prefixed encoding of
+// (kind, sender, context, payload), compared in constant time
+// (std.crypto.ct_eq). kind stops cross-type splicing, sender binds
+// the claimed origin, and context -- a caller-chosen document /
+// session id, or epoch+round for acks -- stops replay into another
+// document, epoch, or ack round. Verify BEFORE merge/from_json/ack;
+// a failed verify must drop the payload untouched.
+//
+// Honest limit: HMAC is group authentication. Every holder of the
+// shared key can sign as any sender, so this stops outsiders and
+// accidental cross-talk, not a malicious key holder spoofing a
+// writer or acking for another member. Per-replica authenticity
+// needs per-replica keys (select the key by the unverified sender
+// peek below, then verify) or the Ed25519 envelope at the end of
+// this file with a trusted public-key registry, which this
+// package does not maintain. Keys
+// are caller-managed secrets: never ship, log, or embed them in
+// state; rotate by re-signing under the new key (old envelopes then
+// fail closed).
+
+/// Minimum HMAC key length accepted: short keys are brute-forceable
+/// offline against one captured envelope.
+pub fn min_signing_key_len() -> u64 { 16 }
+
+@derive(std.Json)
+pub struct SignedEnvelope {
+    version: u64
+    kind: str
+    sender: str
+    context: str
+    payload: str
+    mac: str
+}
+
+fn valid_signing_key(key: str) -> bool {
+    key.len() >= min_signing_key_len() && key.len() <= 1024
+}
+
+fn valid_envelope_context(context: str) -> bool {
+    if context.len() > 256 { return false }
+    for c in context.chars() {
+        let scalar: u32 = c
+        if scalar < 32 || scalar == 127 { return false }
+    }
+    true
+}
+
+fn envelope_mac_hex(key: str, kind: str, sender: str, context: str, payload: str) -> str {
+    let input = "bloodstack-crdt-signed-v1\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${context.len()}:${context}\u{0}${payload.len()}:${payload}"
+    let digest = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(input))
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let b = digest[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+/// Sign `payload` (usually a state's try_to_json output) as
+/// `sender` for `kind` within `context`. Err on a short/oversized
+/// key, invalid kind/sender/context, or oversized payload.
+pub fn sign_envelope(key: str, kind: str, sender: str, context: str, payload: str) -> Result<str, str> {
+    if !valid_signing_key(key) { return .Err("signing key too short or too long") }
+    if !is_valid_replica_id(kind) { return .Err("envelope kind invalid") }
+    if !is_valid_replica_id(sender) { return .Err("envelope sender invalid") }
+    if !valid_envelope_context(context) { return .Err("envelope context invalid") }
+    if json_too_large(payload) { return .Err("envelope payload too large") }
+    let envelope = SignedEnvelope {
+        version: 1,
+        kind: kind.clone(),
+        sender: sender.clone(),
+        context: context.clone(),
+        payload: payload.clone(),
+        mac: envelope_mac_hex(key, kind, sender, context, payload),
+    }
+    checked_json(std.json.encode(envelope))
+}
+
+/// Unverified sender peek, for selecting a per-replica key before
+/// verify_envelope. The value is attacker-controlled until the MAC
+/// verifies; never authorize on it alone.
+pub fn signed_envelope_sender(envelope_json: str) -> Result<str, str> {
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<SignedEnvelope>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => SignedEnvelope { version: 0, kind: "", sender: "", context: "", payload: "", mac: "" } }
+    if e.version != 1 || !is_valid_replica_id(e.sender) {
+        return .Err("unsupported envelope version or sender")
+    }
+    .Ok(e.sender.clone())
+}
+
+/// Verify an envelope and return its payload. expected_sender ""
+/// accepts any sender a key holder signed as (group authentication
+/// only); a non-empty expected_sender, kind, and context must all
+/// match exactly. Err -- payload withheld -- on any mismatch, bad
+/// MAC, short key, or malformed envelope.
+pub fn verify_envelope(key: str, expected_kind: str, expected_sender: str, expected_context: str, envelope_json: str) -> Result<str, str> {
+    if !valid_signing_key(key) { return .Err("signing key too short or too long") }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<SignedEnvelope>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => SignedEnvelope { version: 0, kind: "", sender: "", context: "", payload: "", mac: "" } }
+    if e.version != 1 { return .Err("unsupported envelope version") }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if !expected_sender.is_empty() && e.sender != expected_sender {
+        return .Err("envelope sender mismatch")
+    }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if !is_valid_replica_id(e.sender) || !valid_envelope_context(e.context)
+        || json_too_large(e.payload) || e.mac.len() != 64 {
+        return .Err("envelope field invalid")
+    }
+    let expected_mac = envelope_mac_hex(key, e.kind, e.sender, e.context, e.payload)
+    if !std.crypto.ct_eq(std.bytes.of_str(expected_mac), std.bytes.of_str(e.mac)) {
+        return .Err("envelope MAC mismatch")
+    }
+    .Ok(e.payload.clone())
+}
+
+fn sign_state(key: str, kind: str, sender: str, context: str, payload: Result<str, str>) -> Result<str, str> {
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let json = match payload { .Ok(v) => v.clone(), .Err(_) => "" }
+    sign_envelope(key, kind, sender, context, json)
+}
+
+/// Typed signed transport. The sender is the state's replica (for
+/// LWW, the writer: relayed writes signed by a non-writer are
+/// rejected by from_signed_json, use verify_envelope directly for
+/// group-authenticated relay). Contents may still carry other
+/// replicas' dots relayed by the sender -- authenticated as the
+/// sender's assertion, not as each dot's origin.
+pub fn GCounter.to_signed_json(c: GCounter, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "g_counter", c.replica, context, c.try_to_json())
+}
+pub fn GCounter.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<GCounter, str> {
+    let payload = verify_envelope(key, "g_counter", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = GCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let c = match state { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("invalid") }
+    if !expected_sender.is_empty() && c.replica() != expected_sender {
+        return .Err("signed g_counter replica mismatch")
+    }
+    .Ok(c)
+}
+pub fn PNCounter.to_signed_json(c: PNCounter, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "pn_counter", c.replica, context, c.try_to_json())
+}
+pub fn PNCounter.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<PNCounter, str> {
+    let payload = verify_envelope(key, "pn_counter", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = PNCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let c = match state { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("invalid") }
+    if !expected_sender.is_empty() && c.replica() != expected_sender {
+        return .Err("signed pn_counter replica mismatch")
+    }
+    .Ok(c)
+}
+pub fn LWWRegister.to_signed_json(r: LWWRegister, key: str, context: str) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    sign_state(key, "lww_register", r.writer, context, r.try_to_json())
+}
+pub fn LWWRegister.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<LWWRegister, str> {
+    let payload = verify_envelope(key, "lww_register", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = LWWRegister.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    // Writer binding: the signer must be the writer, so a signed
+    // envelope cannot launder a spoofed writer field. With
+    // expected_sender "" the sender peek is still bound to writer
+    // through the MAC-covered sender field.
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if !r.is_set() || r.writer() != sender_id {
+        return .Err("signed lww_register writer mismatch")
+    }
+    .Ok(r)
+}
+pub fn ORSet.to_signed_json(s: ORSet, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "or_set", s.replica, context, s.try_to_json())
+}
+pub fn ORSet.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<ORSet, str> {
+    let payload = verify_envelope(key, "or_set", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = ORSet.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let s = match state { .Ok(v) => v.duplicate(), .Err(_) => ORSet.new("invalid") }
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if s.replica() != sender_id {
+        return .Err("signed or_set replica mismatch")
+    }
+    .Ok(s)
+}
+pub fn MVRegister.to_signed_json(r: MVRegister, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "mv_register", r.replica, context, r.try_to_json())
+}
+pub fn MVRegister.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<MVRegister, str> {
+    let payload = verify_envelope(key, "mv_register", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = MVRegister.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => MVRegister.new("invalid") }
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if r.replica() != sender_id {
+        return .Err("signed mv_register replica mismatch")
+    }
+    .Ok(r)
+}
+pub fn RgaText.to_signed_json(t: RgaText, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "rga_text", t.replica, context, t.try_to_json())
+}
+pub fn RgaText.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<RgaText, str> {
+    let payload = verify_envelope(key, "rga_text", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = RgaText.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let t = match state { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("invalid") }
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if t.replica() != sender_id {
+        return .Err("signed rga_text replica mismatch")
+    }
+    .Ok(t)
+}
+
+fn ack_context(epoch: u64, round: u64) -> str {
+    "epoch:${epoch}:round:${round}"
+}
+
+/// Sign an ack frontier as `replica` for one membership epoch+round.
+/// The context binding makes the envelope unusable in another epoch
+/// or round, so a captured ack cannot be replayed to gate later GC.
+pub fn sign_ack_envelope(key: str, replica: str, epoch: u64, round: u64, frontier: Frontier) -> Result<str, str> {
+    sign_state(key, "ack_frontier", replica, ack_context(epoch, round), frontier.try_to_json())
+}
+
+/// Ack only from a signed envelope whose MAC verifies for the
+/// current epoch+round; the acking member is the envelope sender.
+/// False -- nothing recorded -- on a bad MAC, wrong epoch/round
+/// (replay), or any ack_in_round rejection. With a shared group key
+/// a key holder can still ack as another member (see envelope
+/// limit); with per-member keys, peek signed_envelope_sender, pick
+/// that member's key, and pass it here.
+pub fn Membership.ack_signed(mut m: Membership, key: str, envelope_json: str, now: u64) -> bool {
+    let sender = signed_envelope_sender(envelope_json)
+    if sender is .Err(_) { return false }
+    let replica = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    let payload = verify_envelope(key, "ack_frontier", replica, ack_context(m.epoch, m.ack_round), envelope_json)
+    if payload is .Err(_) { return false }
+    let frontier = Frontier.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if frontier is .Err(_) { return false }
+    let f = match frontier { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
+    m.ack_in_round(replica, f, now, m.ack_round)
+}
+
+// ---------- optional per-replica signed envelope (Ed25519) ----------
+//
+// Additive alternative to the HMAC envelope above, for peers that
+// cannot share a secret: each replica holds its own Ed25519 seed
+// (std.crypto.ed25519_*, no new dependency) and verifiers pin the
+// replica's public key in their own registry. That closes the HMAC
+// group-authentication limit -- a holder of replica A's seed cannot
+// sign as replica B unless B's pinned key is also theirs -- but
+// only if the registry binding (replica id -> public key) is itself
+// trusted: this package maintains no registry, enrolment, rotation,
+// or revocation, and an envelope deliberately carries no public
+// key, so there is nothing in-band for a verifier to trust on
+// first use. Select the pinned key by the unverified sender peek,
+// then verify with that sender named explicitly; a failed verify
+// must drop the payload untouched, exactly as with HMAC.
+//
+// The signing input is domain-separated from the HMAC envelope
+// ("...-ed25519-v1") and the envelope pins alg "ed25519", so an
+// HMAC envelope cannot be spliced into this path or vice versa.
+// Verification additionally refuses small-order / non-canonical
+// public keys and signature R points and S >= L, pinning the
+// strict RFC 8032 checks that differ between verifier variants,
+// regardless of which variant std implements. Seeds are
+// caller-managed secrets (generate with a CSPRNG, one per
+// replica): never ship, log, or embed them in state;
+// rotate by pinning the new public key and re-signing (old
+// envelopes then fail closed).
+
+@derive(std.Json)
+pub struct Ed25519Envelope {
+    version: u64
+    alg: str
+    kind: str
+    sender: str
+    context: str
+    payload: str
+    signature: str
+}
+
+fn bytes_to_hex(bytes: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bytes.len() { break }
+        let b = bytes[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+/// Strict lowercase-hex decode of exactly `expected_len` bytes.
+/// Uppercase or non-hex input is refused: one canonical encoding
+/// for keys and signatures, no alternate spellings to splice.
+fn hex_decode_strict(s: str, expected_len: u64) -> Result<Vec<u8>, str> {
+    if s.len() != expected_len * 2 { return .Err("hex length invalid") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= expected_len { break }
+        let hi = s.byte(i * 2)
+        let lo = s.byte(i * 2 + 1)
+        let hi_v: u64 = 0
+        let lo_v: u64 = 0
+        if hi >= 48 && hi <= 57 { hi_v = (hi - 48).to_u64() }
+        else if hi >= 97 && hi <= 102 { hi_v = (hi - 87).to_u64() }
+        else { return .Err("hex digit invalid") }
+        if lo >= 48 && lo <= 57 { lo_v = (lo - 48).to_u64() }
+        else if lo >= 97 && lo <= 102 { lo_v = (lo - 87).to_u64() }
+        else { return .Err("hex digit invalid") }
+        out.push((hi_v * 16 + lo_v).to_u8())
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+/// Small-order / non-canonical Ed25519 point encodings are refused
+/// (standard blacklist, including sign-bit and non-canonical y
+/// variants), so a pinned key or signature R cannot be a point of
+/// small order that strict and ZIP-215 verifiers judge differently.
+fn ed25519_point_valid(enc: Vec<u8>) -> bool {
+    if enc.len() != 32 { return false }
+    let top = enc[31] & 0x7f
+    if top == 0x7f {
+        // y (sign bit masked) must be canonical: y < 2^255 - 19,
+        // i.e. not (low bytes all 0xff with byte 0 at least 0xed).
+        let rest_ff = true
+        let i: u64 = 1
+        loop {
+            if i >= 31 { break }
+            if enc[i] != 0xff { rest_ff = false }
+            i = i + 1
+        }
+        if rest_ff && enc[0] >= 0xed { return false }
+    }
+    let hex = bytes_to_hex(enc)
+    for bad in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "5866666666666666666666666666666666666666666666666666666666666666",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "58666666666666666666666666666666666666666666666666666666666666e6",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        if hex == bad { return false }
+    }
+    true
+}
+
+fn ed25519_signature_canonical(sig: Vec<u8>) -> bool {
+    if sig.len() != 64 { return false }
+    let r_point = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        r_point.push(sig[i])
+        i = i + 1
+    }
+    if !ed25519_point_valid(r_point) { return false }
+    // S must be below the group order L (little-endian compare
+    // from the most significant byte).
+    let order = hex_decode_strict(
+        "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010", 32)
+    let l = match order { .Ok(v) => v, .Err(_) => return false }
+    let j: u64 = 32
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        if sig[32 + j] < l[j] { return true }
+        if sig[32 + j] > l[j] { return false }
+    }
+    false
+}
+
+fn ed25519_signing_input(kind: str, sender: str, context: str, payload: str) -> str {
+    "bloodstack-crdt-signed-ed25519-v1\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${context.len()}:${context}\u{0}${payload.len()}:${payload}"
+}
+
+/// The public key for a replica seed, as 64 lowercase hex chars --
+/// the value verifiers pin in their registry against the replica
+/// id. Deriving it here keeps seed handling in one place.
+pub fn ed25519_public_key_hex(seed: [u8; 32]) -> str {
+    let public = std.crypto.ed25519_public(seed)
+    let bytes = Vec.new<u8>()
+    for b in public { bytes.push(b) }
+    bytes_to_hex(bytes)
+}
+
+/// Sign `payload` as `sender` for `kind` within `context` with the
+/// replica's Ed25519 seed. Err on invalid kind/sender/context or
+/// an oversized payload.
+pub fn sign_envelope_ed25519(seed: [u8; 32], kind: str, sender: str, context: str, payload: str) -> Result<str, str> {
+    if !is_valid_replica_id(kind) { return .Err("envelope kind invalid") }
+    if !is_valid_replica_id(sender) { return .Err("envelope sender invalid") }
+    if !valid_envelope_context(context) { return .Err("envelope context invalid") }
+    if json_too_large(payload) { return .Err("envelope payload too large") }
+    let input = ed25519_signing_input(kind, sender, context, payload)
+    let raw_sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input))
+    let sig = Vec.new<u8>()
+    for b in raw_sig { sig.push(b) }
+    let envelope = Ed25519Envelope {
+        version: 1,
+        alg: "ed25519".clone(),
+        kind: kind.clone(),
+        sender: sender.clone(),
+        context: context.clone(),
+        payload: payload.clone(),
+        signature: bytes_to_hex(sig),
+    }
+    checked_json(std.json.encode(envelope))
+}
+
+/// Unverified sender peek, for selecting the pinned public key
+/// before verify_envelope_ed25519. The value is attacker-controlled
+/// until the signature verifies; never authorize on it alone.
+pub fn ed25519_envelope_sender(envelope_json: str) -> Result<str, str> {
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<Ed25519Envelope>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => Ed25519Envelope { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), context: "".clone(), payload: "".clone(), signature: "".clone() } }
+    if e.version != 1 || e.alg != "ed25519" || !is_valid_replica_id(e.sender) {
+        return .Err("unsupported envelope version, alg, or sender")
+    }
+    .Ok(e.sender.clone())
+}
+
+/// Verify an Ed25519 envelope against the public key pinned for
+/// `expected_sender` and return its payload. Unlike the HMAC path
+/// there is no accept-any-sender form: expected_sender must be
+/// non-empty and match exactly, as must kind and context, so a
+/// signature can never be re-attributed to another replica. Err --
+/// payload withheld -- on any mismatch, a malformed, small-order,
+/// or non-canonical key/signature, or a bad signature.
+pub fn verify_envelope_ed25519(public_key_hex: str, expected_kind: str, expected_sender: str, expected_context: str, envelope_json: str) -> Result<str, str> {
+    if expected_sender.is_empty() { return .Err("envelope expected sender required") }
+    let public_decoded = hex_decode_strict(public_key_hex, 32)
+    if public_decoded is .Err(_) { return .Err("ed25519 public key invalid") }
+    let public_key = match public_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_point_valid(public_key) {
+        return .Err("ed25519 public key invalid")
+    }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<Ed25519Envelope>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => Ed25519Envelope { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), context: "".clone(), payload: "".clone(), signature: "".clone() } }
+    if e.version != 1 || e.alg != "ed25519" {
+        return .Err("unsupported envelope version or alg")
+    }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if e.sender != expected_sender { return .Err("envelope sender mismatch") }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if !is_valid_replica_id(e.sender) || !valid_envelope_context(e.context)
+        || json_too_large(e.payload) {
+        return .Err("envelope field invalid")
+    }
+    let sig_decoded = hex_decode_strict(e.signature, 64)
+    if sig_decoded is .Err(_) { return .Err("ed25519 signature invalid") }
+    let sig = match sig_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_signature_canonical(sig) {
+        return .Err("ed25519 signature invalid")
+    }
+    let raw_key: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        raw_key[i] = public_key[i]
+        i = i + 1
+    }
+    let input = ed25519_signing_input(e.kind, e.sender, e.context, e.payload)
+    if !(std.crypto.ed25519_verify_bytes(raw_key, std.bytes.of_str(input), sig) is .Valid) {
+        return .Err("ed25519 signature mismatch")
+    }
+    .Ok(e.payload.clone())
+}
+
+fn sign_state_ed25519(seed: [u8; 32], kind: str, sender: str, context: str, payload: Result<str, str>) -> Result<str, str> {
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let json = match payload { .Ok(v) => v.clone(), .Err(_) => "" }
+    sign_envelope_ed25519(seed, kind, sender, context, json)
+}
+
+/// Typed per-replica signed transport, mirroring the HMAC forms:
+/// the sender is the state's replica (for LWW, the writer), and
+/// from_signed_json_ed25519 binds the decoded replica/writer to
+/// expected_sender, so a signed envelope cannot launder a spoofed
+/// replica or writer field. Contents may still carry other
+/// replicas' dots relayed by the sender -- authenticated as the
+/// sender's assertion, not as each dot's origin.
+pub fn GCounter.to_signed_json_ed25519(c: GCounter, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "g_counter", c.replica, context, c.try_to_json())
+}
+pub fn GCounter.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<GCounter, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "g_counter", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = GCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let c = match state { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("invalid") }
+    if c.replica() != expected_sender {
+        return .Err("signed g_counter replica mismatch")
+    }
+    .Ok(c)
+}
+pub fn PNCounter.to_signed_json_ed25519(c: PNCounter, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "pn_counter", c.replica, context, c.try_to_json())
+}
+pub fn PNCounter.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<PNCounter, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "pn_counter", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = PNCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let c = match state { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("invalid") }
+    if c.replica() != expected_sender {
+        return .Err("signed pn_counter replica mismatch")
+    }
+    .Ok(c)
+}
+pub fn LWWRegister.to_signed_json_ed25519(r: LWWRegister, seed: [u8; 32], context: str) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    sign_state_ed25519(seed, "lww_register", r.writer, context, r.try_to_json())
+}
+pub fn LWWRegister.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<LWWRegister, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "lww_register", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = LWWRegister.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    if !r.is_set() || r.writer() != expected_sender {
+        return .Err("signed lww_register writer mismatch")
+    }
+    .Ok(r)
+}
+pub fn ORSet.to_signed_json_ed25519(s: ORSet, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "or_set", s.replica, context, s.try_to_json())
+}
+pub fn ORSet.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<ORSet, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "or_set", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = ORSet.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let s = match state { .Ok(v) => v.duplicate(), .Err(_) => ORSet.new("invalid") }
+    if s.replica() != expected_sender {
+        return .Err("signed or_set replica mismatch")
+    }
+    .Ok(s)
+}
+pub fn MVRegister.to_signed_json_ed25519(r: MVRegister, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "mv_register", r.replica, context, r.try_to_json())
+}
+pub fn MVRegister.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<MVRegister, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "mv_register", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = MVRegister.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => MVRegister.new("invalid") }
+    if r.replica() != expected_sender {
+        return .Err("signed mv_register replica mismatch")
+    }
+    .Ok(r)
+}
+pub fn RgaText.to_signed_json_ed25519(t: RgaText, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "rga_text", t.replica, context, t.try_to_json())
+}
+pub fn RgaText.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<RgaText, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "rga_text", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = RgaText.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let t = match state { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("invalid") }
+    if t.replica() != expected_sender {
+        return .Err("signed rga_text replica mismatch")
+    }
+    .Ok(t)
+}
+
+/// Sign an ack frontier as `replica` for one membership
+/// epoch+round with the replica's own seed. The context binding
+/// makes the envelope unusable in another epoch or round, so a
+/// captured ack cannot be replayed to gate later GC.
+pub fn sign_ack_envelope_ed25519(seed: [u8; 32], replica: str, epoch: u64, round: u64, frontier: Frontier) -> Result<str, str> {
+    sign_state_ed25519(seed, "ack_frontier", replica, ack_context(epoch, round), frontier.try_to_json())
+}
+
+/// Ack only from an Ed25519 envelope whose signature verifies
+/// against the key pinned for `expected_sender` in the current
+/// epoch+round; the acking member is expected_sender, and the
+/// envelope sender must match it exactly. False -- nothing
+/// recorded -- on a bad signature, wrong sender, wrong
+/// epoch/round (replay), or any ack_in_round rejection. Unlike
+/// the shared-key ack_signed, another member's seed cannot ack
+/// for expected_sender.
+pub fn Membership.ack_signed_ed25519(mut m: Membership, public_key_hex: str, expected_sender: str, envelope_json: str, now: u64) -> bool {
+    let payload = verify_envelope_ed25519(public_key_hex, "ack_frontier", expected_sender, ack_context(m.epoch, m.ack_round), envelope_json)
+    if payload is .Err(_) { return false }
+    let frontier = Frontier.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if frontier is .Err(_) { return false }
+    let f = match frontier { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
+    m.ack_in_round(expected_sender, f, now, m.ack_round)
 }

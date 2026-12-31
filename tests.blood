@@ -442,7 +442,7 @@ fn must_mv(r: Result<MVRegister, str>) -> MVRegister {
 
 fn must_frontier(r: Result<Frontier, str>) -> Frontier {
     assert r is .Ok(_)
-    match r { .Ok(v) => v, .Err(_) => Frontier.new() }
+    match r { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
 }
 
 fn big_value() -> str {
@@ -475,7 +475,7 @@ test "frontier minimum dominates and fails closed" {
     let b = Frontier.new()
     b.observe("phone", 2)
     // laptop missing from b: minimum drops it entirely.
-    let min = Frontier.minimum([a, b])
+    let min = Frontier.minimum([a.duplicate(), b.duplicate()])
     assert min.get("phone") == 2
     assert min.get("laptop") == 0
     assert Frontier.minimum([]).is_empty()
@@ -750,4 +750,1543 @@ test "or-set and rga converge under every merge order of three" {
         assert state.text() == text_orders[0].text()
         assert state.canonical_json() == text_orders[0].canonical_json()
     }
+}
+
+// ---------- delta sync ----------
+
+fn frontier_of(replica: str, seq: u64) -> Frontier {
+    let f = Frontier.new()
+    f.observe(replica, seq)
+    f
+}
+
+fn must_membership(r: Result<Membership, str>) -> Membership {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => Membership.new() }
+}
+
+test "delta counters and lww frontier and state" {
+    let g = GCounter.new("a")
+    g.increment(10)
+    let g_peer = GCounter.new("a")
+    g_peer.increment(4)
+    let g_delta = g.delta_since(frontier_of("a", 4))
+    assert g_delta.count_for("a") == 10
+    g_peer.apply_delta(g_delta)
+    assert g_peer.value() == 10
+    // Up-to-date frontier: empty delta, applying it changes nothing.
+    assert g.delta_since(frontier_of("a", 10)).value() == 0
+    assert g.delta_since_state(g_peer).value() == 0
+
+    let pn = PNCounter.new("a")
+    pn.increment(10)
+    pn.decrement(3)
+    let pn_peer = PNCounter.new("a")
+    pn_peer.increment(5)
+    pn_peer.decrement(3)
+    let pn_delta = pn.delta_since(frontier_of("a", 5))
+    assert pn_delta.positive_value() == 10
+    // Negative half rides in full: the frontier only acks the
+    // positive slot (see the dedicated negative test below).
+    assert pn_delta.negative_value() == 3
+    pn_peer.apply_delta(pn_delta)
+    assert pn_peer.value() == 7
+    assert pn_peer.equals(pn)
+
+    let r = LWWRegister.with_value("a", "red", 10)
+    // Acked through the write's own timestamp still ships, settling
+    // a same-timestamp tie the peer may hold the losing side of.
+    assert r.delta_since(frontier_of("a", 10)).is_set()
+    assert !r.delta_since(frontier_of("a", 11)).is_set()
+    let tie_peer = LWWRegister.with_value("a", "blue", 10)
+    tie_peer.apply_delta(r.delta_since_state(tie_peer))
+    assert tie_peer.value() == "red"
+    assert !r.delta_since_state(tie_peer).is_set()
+}
+
+test "delta or-set carries tombstone for old add and is idempotent" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    a.add("pear")
+    let peer = a.with_replica("b")
+    let acked = a.frontier()
+    // Remove of an add the peer already acked: the frontier cannot
+    // prove the peer saw the remove, so the tombstone must ride.
+    assert a.remove("apple")
+    a.add("plum")
+    let delta = a.delta_since(acked)
+    assert delta.add_count() == 1
+    assert delta.tombstone_count() == 1
+    // Deltas ship as ordinary state JSON.
+    let wire = must_or(ORSet.from_json(delta.to_json()))
+    peer.apply_delta(wire)
+    assert std.text.join(peer.values(), ",") == "pear,plum"
+    assert peer.canonical_json() == a.canonical_json()
+    peer.apply_delta(wire)
+    assert peer.canonical_json() == a.canonical_json()
+    // Up-to-date frontier: no adds, tombstones still ride in full.
+    let idle = a.delta_since(a.frontier())
+    assert idle.add_count() == 0
+    assert idle.tombstone_count() == 1
+    // Exact delta against the caught-up peer is fully empty.
+    let exact_idle = a.delta_since_state(peer)
+    assert exact_idle.add_count() == 0
+    assert exact_idle.tombstone_count() == 0
+    assert exact_idle.gc_range_count() == 0
+}
+
+test "delta mv-register resolution reaches peer that acked first write" {
+    let a = MVRegister.new("a")
+    a.set("red")
+    let peer = a.with_replica("b")
+    let acked = a.frontier()
+    a.set("blue")
+    let delta = a.delta_since(acked)
+    assert delta.entry_count() == 1
+    assert delta.tombstone_count() == 1
+    peer.apply_delta(delta)
+    assert std.text.join(peer.values(), ",") == "blue"
+    assert peer.canonical_json() == a.canonical_json()
+    assert a.delta_since_state(peer).entry_count() == 0
+    assert a.delta_since_state(peer).tombstone_count() == 0
+}
+
+test "delta rga carries delete of old character" {
+    let t = RgaText.new("a")
+    t.append("cat")
+    let peer = t.with_replica("b")
+    let acked = t.frontier()
+    assert t.delete(0)
+    t.append("!")
+    let delta = t.delta_since(acked)
+    // Deleted 'c' (old seq) plus new '!' ride; live old nodes do not.
+    assert delta.node_count() == 2
+    let wire = must_rga(RgaText.from_json(delta.to_json()))
+    peer.apply_delta(wire)
+    assert peer.text() == "at!"
+    assert peer.canonical_json() == t.canonical_json()
+    peer.apply_delta(wire)
+    assert peer.text() == "at!"
+    assert t.delta_since_state(peer).node_count() == 0
+}
+
+test "delta gc ranges prevent resurrection and lying frontier under-delivers" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    a.add("pear")
+    let stale = a.with_replica("b")
+    assert a.remove("apple")
+    assert a.gc(frontier_of("a", 2)) == 1
+    let delta = a.delta_since(stale.frontier())
+    assert delta.gc_range_count() == 1
+    stale.apply_delta(delta)
+    assert std.text.join(stale.values(), ",") == "pear"
+    assert stale.canonical_json() == a.canonical_json()
+
+    // Negative: a frontier that over-claims what the peer applied
+    // under-delivers. The exact-state delta repairs it.
+    let sender = ORSet.new("a")
+    sender.add("x")
+    sender.add("y")
+    sender.add("z")
+    let liar = ORSet.new("b")
+    liar.apply_delta(sender.delta_since(frontier_of("a", 2)))
+    assert std.text.join(liar.values(), ",") == "z"
+    assert !liar.equals(sender)
+    liar.apply_delta(sender.delta_since_state(liar))
+    assert liar.canonical_json() == sender.canonical_json()
+}
+
+test "delta apply equals full merge for every type" {
+    let g_a = GCounter.new("a")
+    g_a.increment(3)
+    let g_b = GCounter.new("b")
+    g_b.increment(4)
+    assert g_a.merged(g_b).equals(g_a.merged(g_b.delta_since_state(g_a)))
+
+    let s_a = ORSet.new("a")
+    s_a.add("one")
+    let s_b = s_a.with_replica("b")
+    s_a.remove("one")
+    s_b.add("two")
+    let via_delta = s_a.duplicate()
+    via_delta.apply_delta(s_b.delta_since(s_a.frontier()))
+    assert via_delta.canonical_json() == s_a.merged(s_b).canonical_json()
+    let via_exact = s_b.duplicate()
+    via_exact.apply_delta(s_a.delta_since_state(s_b))
+    assert via_exact.canonical_json() == s_a.merged(s_b).canonical_json()
+
+    let t_a = RgaText.new("a")
+    t_a.append("hi")
+    let t_b = t_a.with_replica("b")
+    t_a.delete(0)
+    t_b.append("!")
+    let text_delta = t_a.duplicate()
+    text_delta.apply_delta(t_b.delta_since(t_a.frontier()))
+    assert text_delta.canonical_json() == t_a.merged(t_b).canonical_json()
+    assert text_delta.text() == t_a.merged(t_b).text()
+}
+
+test "or-set add_many is atomic and minting stays canonical" {
+    let s = ORSet.new("a")
+    s.add("one")
+    assert s.try_add_many(["two", big_value()]) is .Err(_)
+    assert s.len() == 1
+    // No dot was burned by the failed batch.
+    assert s.add("two").seq == 2
+    assert s.add_many(["three", "four"]) == 2
+    assert std.text.join(s.values(), ",") == "four,one,three,two"
+    let invalid = ORSet.new("")
+    assert invalid.try_add_many(["x"]) is .Err(_)
+    // Writer sorting before existing entries: insertion keeps the
+    // canonical order a merge would produce.
+    let z = ORSet.new("z")
+    z.add("zebra")
+    let forked = z.with_replica("a")
+    forked.add("apple")
+    assert forked.add_many(["banana", "cherry"]) == 2
+    assert std.text.join(forked.values(), ",") == "apple,banana,cherry,zebra"
+    assert must_or(ORSet.from_json(forked.to_json())).equals(forked)
+    assert forked.merged(z).canonical_json() == z.merged(forked).canonical_json()
+}
+
+// ---------- membership, leases, ack frontiers ----------
+
+test "membership join renew leave epoch and fence" {
+    let m = Membership.new()
+    assert m.epoch() == 1
+    assert m.join("a", 100, 50) is .Ok(150)
+    assert m.epoch() == 2
+    assert m.join("b", 100, 50) is .Ok(150)
+    assert m.epoch() == 3
+    // Join while live renews in place: no epoch bump, lease never shrinks.
+    assert m.join("a", 120, 10) is .Ok(150)
+    assert m.epoch() == 3
+    assert m.renew("b", 120, 100) is .Ok(220)
+    assert std.text.join(m.active_members(149), ",") == "a,b"
+    assert m.can_write("a", 149)
+    let fence = m.fence("a", 149)
+    assert fence is .Ok(3)
+    assert m.validate_fence("a", 3, 149)
+    // Leave bumps the epoch and fences the old view.
+    assert m.leave("b")
+    assert m.epoch() == 4
+    assert !m.leave("b")
+    assert !m.validate_fence("a", 3, 149)
+    assert m.validate_fence("a", 4, 149)
+    assert !m.is_member("b")
+    // Lease expiry at the boundary (time only moves forward in a
+    // view; see the clock-regression test).
+    assert !m.can_write("a", 150)
+    assert !m.validate_fence("a", 4, 150)
+    assert m.fence("a", 150) is .Err(_)
+    assert m.fence("ghost", 150) is .Err(_)
+}
+
+test "membership negative joins renewals and exhausted epoch" {
+    let m = Membership.new()
+    assert m.join("", 0, 10) is .Err(_)
+    assert m.join("a", 0, 0) is .Err(_)
+    assert m.join("a", 18446744073709551615, 1) is .Err(_)
+    assert m.member_count() == 0
+    assert m.renew("ghost", 0, 10) is .Err(_)
+    assert m.join("a", 0, 10) is .Ok(10)
+    assert m.renew("a", 10, 10) is .Err(_)
+    assert Membership.try_new(0) is .Err(_)
+    let exhausted = must_membership(Membership.try_new(18446744073709551615))
+    assert exhausted.join("a", 0, 10) is .Err(_)
+    assert exhausted.member_count() == 0
+    let round_max = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":18446744073709551615,\"members\":[]}"))
+    assert round_max.begin_ack_round() is .Err(_)
+}
+
+test "membership ack rounds gate the stable frontier" {
+    let m = Membership.new()
+    m.join("a", 0, 1000)
+    m.join("b", 0, 1000)
+    // No round begun: acks rejected, frontier empty (fail closed).
+    assert !m.ack("a", frontier_of("x", 5), 10)
+    assert m.stable_frontier(10).is_empty()
+    assert m.begin_ack_round() is .Ok(1)
+    assert m.ack("a", frontier_of("x", 5), 10)
+    // Live member b has not acked this round: frontier blocked.
+    assert m.stable_frontier(10).get("x") == 0
+    // Stale-round and unknown-member acks are rejected.
+    assert !m.ack_in_round("b", frontier_of("x", 3), 10, 0)
+    assert !m.ack("ghost", frontier_of("x", 3), 10)
+    assert m.ack("b", frontier_of("x", 3), 10)
+    assert m.stable_frontier(10).get("x") == 3
+    // Within a round an ack never regresses.
+    assert m.ack("a", frontier_of("x", 2), 10)
+    assert m.stable_frontier(10).get("x") == 3
+    // New round: earlier acks stop counting until re-acked, and a
+    // fresh ack replaces (never merges with) the stale one.
+    assert m.begin_ack_round() is .Ok(2)
+    assert m.stable_frontier(10).is_empty()
+    assert m.ack("a", Frontier.new(), 10)
+    assert m.ack("b", frontier_of("x", 9), 10)
+    assert m.stable_frontier(10).get("x") == 0
+    assert m.ack("a", frontier_of("x", 4), 10)
+    assert m.stable_frontier(10).get("x") == 4
+}
+
+test "membership expiry unblocks frontier prune fences rejoin resets ack" {
+    let m = Membership.new()
+    m.join("a", 0, 1000)
+    m.join("b", 0, 1000)
+    m.join("c", 0, 10)
+    m.begin_ack_round()
+    assert m.ack("a", frontier_of("x", 10), 5)
+    assert m.ack("b", frontier_of("x", 10), 5)
+    // c live and silent: blocked. After c's lease expires it stops
+    // blocking, and its late ack is rejected, not counted.
+    assert m.stable_frontier(5).get("x") == 0
+    assert m.stable_frontier(10).get("x") == 10
+    assert !m.ack("c", frontier_of("x", 99), 10)
+    assert m.stable_frontier(10).get("x") == 10
+    let epoch_before = m.epoch()
+    assert m.prune_expired(10) == 1
+    assert m.epoch() == epoch_before + 1
+    assert !m.is_member("c")
+    assert m.prune_expired(10) == 0
+    // Rejoin after expiry resets the ack: c blocks again until it
+    // acks in the current round.
+    assert m.join("c", 10, 1000) is .Ok(_)
+    assert m.stable_frontier(10).get("x") == 0
+    assert m.ack("c", frontier_of("x", 7), 10)
+    assert m.stable_frontier(10).get("x") == 7
+}
+
+test "membership adopt takes only strictly newer epoch" {
+    let m = Membership.new()
+    m.join("a", 0, 100)
+    let newer = m.duplicate()
+    newer.join("b", 0, 100)
+    let stale = m.duplicate()
+    assert m.adopt(newer)
+    assert m.member_count() == 2
+    assert !m.adopt(stale)
+    assert !m.adopt(newer)
+    assert m.member_count() == 2
+}
+
+test "membership stable frontier drives gc for or-set and rga" {
+    let cart = ORSet.new("a")
+    cart.add("apple")
+    let cart_peer = cart.with_replica("b")
+    assert cart.remove("apple")
+    let m = Membership.new()
+    m.join("a", 0, 1000)
+    m.join("b", 0, 1000)
+    m.begin_ack_round()
+    assert m.ack("a", cart.frontier(), 1)
+    // b has not acked the remove: no compaction.
+    assert cart.gc(m.stable_frontier(1)) == 0
+    assert cart.tombstone_count() == 1
+    assert m.ack("b", cart.frontier(), 1)
+    assert cart.gc(m.stable_frontier(1)) == 1
+    assert cart.tombstone_count() == 0
+    cart.apply_delta(cart_peer.delta_since_state(cart))
+    assert !cart.contains("apple")
+
+    let note = RgaText.new("a")
+    note.append("cat")
+    assert note.delete_range(1, 2) == 2
+    m.begin_ack_round()
+    assert m.ack("a", note.frontier(), 1)
+    assert note.gc(m.stable_frontier(1)) == 0
+    assert m.ack("b", note.frontier(), 1)
+    assert note.gc(m.stable_frontier(1)) == 2
+    assert note.text() == "c"
+}
+
+test "membership json round trip and crafted state rejected" {
+    let m = Membership.new()
+    m.join("b", 0, 100)
+    m.join("a", 0, 100)
+    m.begin_ack_round()
+    m.ack("a", frontier_of("x", 5), 1)
+    let back = must_membership(Membership.from_json(m.to_json()))
+    assert back.equals(m)
+    assert std.text.join(back.active_members(1), ",") == "a,b"
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":0,\"ack_round\":0,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":2,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":0,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":0,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":10,\"ack_round\":0,\"ack\":{\"entries\":[]}},{\"replica\":\"a\",\"lease_expires_at\":10,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":0,\"members\":[{\"replica\":\"\",\"lease_expires_at\":10,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":0,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":0,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":1,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":10,\"ack_round\":2,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    assert Membership.from_json("not json") is .Err(_)
+}
+
+// ---------- scale: 10k / 100k ----------
+
+fn numbered_values(start: u64, count: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        out.push("v${start + i}")
+        i = i + 1
+    }
+    out
+}
+
+fn repeated_x(count: u64) -> str {
+    let chunk = ""
+    let i: u64 = 0
+    loop {
+        if i >= 1024 { break }
+        chunk.push("x")
+        i = i + 1
+    }
+    let out = ""
+    let remaining = count
+    loop {
+        if remaining < 1024 { break }
+        out.push(chunk)
+        remaining = remaining - 1024
+    }
+    let tail = ""
+    let j: u64 = 0
+    loop {
+        if j >= remaining { break }
+        tail.push("x")
+        j = j + 1
+    }
+    out.push(tail)
+    out
+}
+
+fn build_rga(replica: str, count: u64) -> RgaText {
+    let t = RgaText.new(replica)
+    let remaining = count
+    loop {
+        if remaining == 0 { break }
+        let chunk = if remaining > 50000 { 50000 } else { remaining }
+        assert t.append(repeated_x(chunk))
+        remaining = remaining - chunk
+    }
+    t
+}
+
+test "scale or-set delta and merge at 10k and 100k" {
+    for size in [10000u64, 100000] {
+        let sender = ORSet.new("a")
+        assert sender.add_many(numbered_values(0, size)) == size
+        assert sender.add_count() == size
+        let caught_up = size - size / 10
+        let peer = ORSet.new("a")
+        assert peer.add_many(numbered_values(0, caught_up)) == caught_up
+        let delta = sender.delta_since(frontier_of("a", caught_up))
+        assert delta.add_count() == size / 10
+        assert sender.delta_since_state(peer).add_count() == size / 10
+        peer.apply_delta(delta)
+        assert peer.add_count() == size
+        assert peer.canonical_json() == sender.canonical_json()
+        assert peer.contains("v${size - 1}")
+    }
+    // Merge of two disjoint 50k halves.
+    let left = ORSet.new("a")
+    left.add_many(numbered_values(0, 50000))
+    let right = ORSet.new("b")
+    right.add_many(numbered_values(50000, 50000))
+    let merged = left.merged(right)
+    assert merged.add_count() == 100000
+    assert merged.canonical_json() == right.merged(left).canonical_json()
+}
+
+test "scale rga delta and text at 10k and 100k" {
+    for size in [10000u64, 100000] {
+        let sender = build_rga("a", size)
+        assert sender.node_count() == size
+        assert sender.len() == size
+        let caught_up = size - size / 10
+        let peer = build_rga("a", caught_up)
+        let delta = sender.delta_since(frontier_of("a", caught_up))
+        assert delta.node_count() == size / 10
+        peer.apply_delta(delta)
+        assert peer.len() == size
+        assert peer.text() == sender.text()
+        assert peer.canonical_json() == sender.canonical_json()
+    }
+}
+
+test "scale membership stable frontier over 1000 members" {
+    let m = Membership.new()
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        assert m.join("m${i}", 0, 1000) is .Ok(_)
+        i = i + 1
+    }
+    assert m.active_members(1).len() == 1000
+    m.begin_ack_round()
+    let j: u64 = 0
+    loop {
+        if j >= 1000 { break }
+        assert m.ack("m${j}", frontier_of("x", 5), 1)
+        j = j + 1
+    }
+    assert m.stable_frontier(1).get("x") == 5
+    let back = must_membership(Membership.from_json(m.to_json()))
+    assert back.equals(m)
+}
+
+// ---------- r2 differential: delta / frontier / lease attacks ----------
+
+test "negative pn delta frontier positive ack cannot drop negative half" {
+    let pn = PNCounter.new("a")
+    pn.increment(10)
+    pn.decrement(3)
+    // Peer acked the positive slot a=10 and never saw negative a=3.
+    // One frontier cannot encode both halves, so the negative half
+    // must ride in full instead of being gated on the positive ack.
+    let peer = PNCounter.new("b")
+    let acked_positive = PNCounter.new("a")
+    acked_positive.increment(10)
+    peer.merge(acked_positive)
+    peer.apply_delta(pn.delta_since(frontier_of("a", 10)))
+    assert peer.value() == 7
+    assert peer.equals(pn)
+    // Honest ack constructors for the counter/LWW frontier shapes.
+    assert pn.frontier().get("a") == 10
+    let g = GCounter.new("a")
+    g.increment(4)
+    assert g.frontier().get("a") == 4
+    assert g.delta_since(g.frontier()).value() == 0
+    let r = LWWRegister.with_value("a", "red", 10)
+    assert r.frontier().get("a") == 10
+}
+
+test "negative delta_since_state same dot smaller value still ships" {
+    // Crafted/colliding dot a:1 with two values merges to the
+    // smaller one; a dot-keyed exact diff used to omit the winner.
+    let sender = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":1,\"adds\":[{\"value\":\"apple\",\"replica\":\"a\",\"seq\":1}],\"removes\":[]}"))
+    let peer = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[{\"value\":\"banana\",\"replica\":\"a\",\"seq\":1}],\"removes\":[]}"))
+    assert sender.delta_since_state(peer).add_count() == 1
+    peer.apply_delta(sender.delta_since_state(peer))
+    assert std.text.join(peer.values(), ",") == "apple"
+    assert peer.canonical_json() == sender.merged(peer).canonical_json()
+
+    let ms = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"a\",\"seq\":1,\"entries\":[{\"value\":\"apple\",\"replica\":\"a\",\"seq\":1}],\"removes\":[]}"))
+    let mp = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"b\",\"seq\":0,\"entries\":[{\"value\":\"banana\",\"replica\":\"a\",\"seq\":1}],\"removes\":[]}"))
+    assert ms.delta_since_state(mp).entry_count() == 1
+    mp.apply_delta(ms.delta_since_state(mp))
+    assert std.text.join(mp.values(), ",") == "apple"
+    assert mp.canonical_json() == ms.merged(mp).canonical_json()
+}
+
+test "delta_since_state omits entries peer already gc compacted" {
+    // Sender still holds add+tombstone a:1; peer compacted a:1..2.
+    let sender = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":1,\"adds\":[{\"value\":\"apple\",\"replica\":\"a\",\"seq\":1}],\"removes\":[{\"replica\":\"a\",\"seq\":1}]}"))
+    let peer = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":1,\"hi\":2}]}"))
+    let delta = sender.delta_since_state(peer)
+    assert delta.add_count() == 0
+    assert delta.tombstone_count() == 0
+    // A narrower sender range covered by the peer's wider range
+    // is omitted too, not just verbatim matches.
+    let s2 = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":1,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":1,\"hi\":1}]}"))
+    assert s2.delta_since_state(peer).gc_range_count() == 0
+    // RGA node the peer compacted is omitted.
+    let text = RgaText.new("a")
+    text.append("x")
+    let text_peer = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"b\",\"seq\":1,\"nodes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":1,\"hi\":1}]}"))
+    assert text.delta_since_state(text_peer).node_count() == 0
+}
+
+test "negative or frontier stops at gap in partial state" {
+    let sender = ORSet.new("a")
+    sender.add("x")
+    sender.add("y")
+    sender.add("z")
+    // Partial state holding only a:3 must not ack a=3: that used
+    // to make delta_since skip x and y forever.
+    let partial = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[{\"value\":\"z\",\"replica\":\"a\",\"seq\":3}],\"removes\":[]}"))
+    assert partial.frontier().get("a") == 0
+    partial.apply_delta(sender.delta_since(partial.frontier()))
+    assert partial.canonical_json() == sender.canonical_json()
+    // Remove-only and gapped states stop at the first missing dot;
+    // tombstones and GC ranges count toward contiguity.
+    let gapped = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[{\"value\":\"x\",\"replica\":\"a\",\"seq\":1},{\"value\":\"z\",\"replica\":\"a\",\"seq\":3}],\"removes\":[{\"replica\":\"a\",\"seq\":2}]}"))
+    assert gapped.frontier().get("a") == 3
+    let compacted = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[{\"value\":\"z\",\"replica\":\"a\",\"seq\":3}],\"removes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":1,\"hi\":2}]}"))
+    assert compacted.frontier().get("a") == 3
+    let mv = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"b\",\"seq\":0,\"entries\":[{\"value\":\"z\",\"replica\":\"a\",\"seq\":2}],\"removes\":[]}"))
+    assert mv.frontier().get("a") == 0
+}
+
+test "negative rga frontier empty while parent orphan missing" {
+    let orphan = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"b\",\"seq\":2,\"nodes\":[{\"replica\":\"a\",\"seq\":2,\"parent_replica\":\"a\",\"parent_seq\":1,\"value\":\"i\",\"deleted\":false}]}"))
+    assert orphan.frontier().is_empty()
+    let parent = RgaText.new("a")
+    parent.append("hi")
+    orphan.merge(parent)
+    assert orphan.text() == "hi"
+    assert orphan.frontier().get("a") == 2
+    // Parent compacted into a GC range is resolved, not orphaned.
+    let anchored = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"b\",\"seq\":4,\"nodes\":[{\"replica\":\"b\",\"seq\":4,\"parent_replica\":\"a\",\"parent_seq\":3,\"value\":\"x\",\"deleted\":false}],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":1,\"hi\":3}]}"))
+    assert anchored.frontier().get("b") == 4
+    assert anchored.frontier().get("a") == 3
+}
+
+test "negative old delta reapplied after gc cannot resurrect" {
+    let sender = ORSet.new("a")
+    sender.add("apple")
+    sender.add("pear")
+    let peer = ORSet.new("b")
+    let old_delta = sender.delta_since_state(peer)
+    peer.apply_delta(old_delta)
+    assert sender.remove("apple")
+    assert sender.gc(frontier_of("a", 2)) == 1
+    peer.apply_delta(sender.delta_since_state(peer))
+    assert std.text.join(peer.values(), ",") == "pear"
+    // The pre-remove delta arriving again (retry/reorder) must not
+    // resurrect apple: the GC range is retained.
+    peer.apply_delta(old_delta)
+    assert std.text.join(peer.values(), ",") == "pear"
+
+    let text = RgaText.new("a")
+    text.append("cat")
+    let text_peer = RgaText.new("b")
+    let old_text_delta = text.delta_since_state(text_peer)
+    text_peer.apply_delta(old_text_delta)
+    assert text.delete_range(1, 2) == 2
+    assert text.gc(frontier_of("a", 3)) == 2
+    text_peer.apply_delta(text.delta_since_state(text_peer))
+    assert text_peer.text() == "c"
+    text_peer.apply_delta(old_text_delta)
+    assert text_peer.text() == "c"
+}
+
+test "rga gc deleted cycle self parent and long chain" {
+    // Crafted parent cycle, both deleted: each anchors only on
+    // the other, so both compact instead of leaking forever.
+    let cycle = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":2,\"nodes\":[{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"a\",\"parent_seq\":2,\"value\":\"x\",\"deleted\":true},{\"replica\":\"a\",\"seq\":2,\"parent_replica\":\"a\",\"parent_seq\":1,\"value\":\"y\",\"deleted\":true}]}"))
+    assert cycle.gc(frontier_of("a", 2)) == 2
+    assert cycle.node_count() == 0
+    let self_parent = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":1,\"nodes\":[{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"a\",\"parent_seq\":1,\"value\":\"x\",\"deleted\":true}]}"))
+    assert self_parent.gc(frontier_of("a", 1)) == 1
+    // Deleted ancestors of a live node stay: the survivor anchors
+    // on them and must not be orphaned to the head.
+    let t = RgaText.new("a")
+    t.append("cat")
+    assert t.delete_range(0, 2) == 2
+    assert t.gc(frontier_of("a", 3)) == 0
+    assert t.text() == "t"
+    assert t.delete(0)
+    assert t.gc(frontier_of("a", 3)) == 3
+    assert t.node_count() == 0
+    // Long deleted chain collapses in one call (was O(n^2)
+    // leaf-at-a-time rescans).
+    let chain = build_rga("a", 10000)
+    assert chain.delete_range(0, 10000) == 10000
+    assert chain.gc(frontier_of("a", 10000)) == 10000
+    assert chain.node_count() == 0
+    assert chain.gc_range_count() == 1
+}
+
+test "negative membership clock regression cannot resurrect expired member" {
+    let m = Membership.new()
+    m.join("a", 100, 50)
+    m.join("b", 100, 1000)
+    m.begin_ack_round()
+    assert m.ack("a", frontier_of("x", 9), 149)
+    assert m.ack("b", frontier_of("x", 9), 149)
+    // Observe a expired at 200 through a query: the view latches.
+    assert !m.can_write("a", 200)
+    assert m.last_now() == 200
+    assert m.stable_frontier(200).get("x") == 9
+    // Clock regresses: a stays expired for write, fence, ack, and
+    // stable_frontier; its old ack does not count again.
+    assert !m.can_write("a", 120)
+    assert m.fence("a", 120) is .Err(_)
+    assert !m.ack("a", frontier_of("x", 99), 120)
+    assert m.stable_frontier(120).get("x") == 9
+    assert std.text.join(m.active_members(120), ",") == "b"
+    // Rejoin at the regressed time is a real rejoin (ack reset,
+    // epoch bump, lease from the latched time), not a renewal.
+    let epoch_before = m.epoch()
+    assert m.join("a", 120, 50) is .Ok(250)
+    assert m.epoch() == epoch_before + 1
+    assert m.stable_frontier(120).get("x") == 0
+    assert m.ack("a", frontier_of("x", 7), 120)
+    assert m.stable_frontier(120).get("x") == 7
+    // The latch persists through JSON; pre-latch JSON still decodes.
+    let back = must_membership(Membership.from_json(m.to_json()))
+    assert back.equals(m)
+    assert back.last_now() == 200
+    assert back.can_write("b", 50)
+    let old = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":0,\"members\":[]}"))
+    assert old.last_now() == 0
+}
+
+test "negative membership adopt rejects exhausted epoch and invalid view" {
+    let m = Membership.new()
+    m.join("a", 0, 1000)
+    // Adopting an epoch-MAX view would brick this view forever.
+    let exhausted = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":18446744073709551615,\"ack_round\":0,\"members\":[]}"))
+    assert !m.adopt(exhausted)
+    assert m.member_count() == 1
+    assert m.join("b", 0, 1000) is .Ok(_)
+    // Split brain: equal epochs with divergent members, neither
+    // side adopts the other (documented: not consensus).
+    let left = Membership.new()
+    left.join("a", 0, 1000)
+    let right = Membership.new()
+    right.join("b", 0, 1000)
+    assert left.epoch() == right.epoch()
+    assert !left.adopt(right)
+    assert !right.adopt(left)
+    assert left.is_member("a") && !left.is_member("b")
+    // Adoption never moves the clock latch backwards.
+    let newer = m.duplicate()
+    newer.join("c", 500, 1000)
+    assert m.observe_time(900) == 900
+    assert m.adopt(newer)
+    assert m.last_now() == 900
+    assert m.is_member("c")
+}
+
+test "membership ack round max does not wrap" {
+    let m = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":18446744073709551615,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":18446744073709551615,\"ack\":{\"entries\":[{\"replica\":\"x\",\"value\":7}]}}]}"))
+    assert m.stable_frontier(1).get("x") == 7
+    assert m.begin_ack_round() is .Err(_)
+    assert m.ack_round() == 18446744073709551615
+    assert m.ack("a", frontier_of("x", 9), 1)
+    assert m.stable_frontier(1).get("x") == 9
+    assert !m.ack_in_round("a", frontier_of("x", 99), 1, 0)
+}
+
+test "negative json crafted counter negative overflow float duplicate keys" {
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":-1}]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551616}]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":1.5}]}") is .Err(_)
+    assert PNCounter.from_json("{\"version\":1,\"kind\":\"pn_counter\",\"replica\":\"a\",\"positive\":[],\"negative\":[{\"replica\":\"a\",\"value\":-3}]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"version\":2,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":2,\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":-1,\"adds\":[],\"removes\":[]}") is .Err(_)
+    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"a\",\"value\":\"x\",\"timestamp\":-5,\"writer\":\"a\"}") is .Err(_)
+}
+
+// Deterministic merge/delta fuzz: fixed-seed LCG, small states,
+// every type. Merge must commute/associate and an exact delta
+// must reach the same canonical state as a full merge.
+fn fuzz_next(mut state: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    state
+}
+
+fn fuzz_or(replica: str, seed: u64) -> ORSet {
+    let s = ORSet.new(replica)
+    let state = seed
+    let values = ["apple", "pear", "plum", "fig"]
+    let i: u64 = 0
+    loop {
+        if i >= 24 { break }
+        let draw = fuzz_next(mut state)
+        let value = values[draw % 4]
+        if draw % 3 == 2 {
+            let _ = s.remove(value)
+        } else {
+            s.add(value)
+        }
+        i = i + 1
+    }
+    s
+}
+
+fn fuzz_mv(replica: str, seed: u64) -> MVRegister {
+    let r = MVRegister.new(replica)
+    let state = seed
+    let values = ["red", "blue", "green"]
+    let i: u64 = 0
+    loop {
+        if i >= 12 { break }
+        let draw = fuzz_next(mut state)
+        r.set(values[draw % 3])
+        i = i + 1
+    }
+    r
+}
+
+fn fuzz_rga(replica: str, seed: u64) -> RgaText {
+    let t = RgaText.new(replica)
+    let state = seed
+    let chars = ["a", "b", "c", "d"]
+    let i: u64 = 0
+    loop {
+        if i >= 24 { break }
+        let draw = fuzz_next(mut state)
+        if draw % 4 == 3 && t.len() > 0 {
+            let _ = t.delete(draw % t.len())
+        } else if draw % 4 == 2 {
+            let _ = t.prepend(chars[draw % 4])
+        } else {
+            let _ = t.append(chars[draw % 4])
+        }
+        i = i + 1
+    }
+    t
+}
+
+test "fuzz merge commutativity and exact delta equals merge deterministic" {
+    let iter: u64 = 0
+    loop {
+        if iter >= 60 { break }
+        let seed = 1234567 + iter * 7919
+        let oa = fuzz_or("a", seed)
+        let ob = fuzz_or("b", seed + 101)
+        let oc = fuzz_or("c", seed + 202)
+        assert oa.merged(ob).canonical_json() == ob.merged(oa).canonical_json()
+        assert oa.merged(ob).merged(oc).canonical_json() == oc.merged(ob).merged(oa).canonical_json()
+        let o_peer = ob.duplicate()
+        o_peer.apply_delta(oa.delta_since_state(ob))
+        assert o_peer.canonical_json() == ob.merged(oa).canonical_json()
+        // Frontier delta against the peer's own contiguous ack.
+        let o_frontier_peer = ob.duplicate()
+        o_frontier_peer.apply_delta(oa.merged(ob).delta_since(ob.frontier()))
+        assert o_frontier_peer.canonical_json() == ob.merged(oa).canonical_json()
+
+        let ma = fuzz_mv("a", seed + 303)
+        let mb = fuzz_mv("b", seed + 404)
+        assert ma.merged(mb).canonical_json() == mb.merged(ma).canonical_json()
+        let m_peer = mb.duplicate()
+        m_peer.apply_delta(ma.delta_since_state(mb))
+        assert m_peer.canonical_json() == mb.merged(ma).canonical_json()
+
+        let ta = fuzz_rga("a", seed + 505)
+        let tb = fuzz_rga("b", seed + 606)
+        let tc = fuzz_rga("c", seed + 707)
+        assert ta.merged(tb).canonical_json() == tb.merged(ta).canonical_json()
+        assert ta.merged(tb).text() == tb.merged(ta).text()
+        assert ta.merged(tb).merged(tc).canonical_json() == tc.merged(tb).merged(ta).canonical_json()
+        let t_peer = tb.duplicate()
+        t_peer.apply_delta(ta.delta_since_state(tb))
+        assert t_peer.canonical_json() == tb.merged(ta).canonical_json()
+
+        let pa = PNCounter.new("a")
+        let pb = PNCounter.new("b")
+        let state = seed + 808
+        let i: u64 = 0
+        loop {
+            if i >= 16 { break }
+            let draw = fuzz_next(mut state)
+            if draw % 2 == 0 { pa.increment(draw % 5) } else { pa.decrement(draw % 5) }
+            if draw % 3 == 0 { pb.decrement(draw % 4) } else { pb.increment(draw % 4) }
+            i = i + 1
+        }
+        assert pa.merged(pb).canonical_json() == pb.merged(pa).canonical_json()
+        let p_peer = pb.duplicate()
+        p_peer.apply_delta(pa.delta_since(pb.frontier()))
+        assert p_peer.canonical_json() == pb.merged(pa).canonical_json()
+        let p_exact = pb.duplicate()
+        p_exact.apply_delta(pa.delta_since_state(pb))
+        assert p_exact.canonical_json() == pb.merged(pa).canonical_json()
+
+        let la = LWWRegister.new("a")
+        let lb = LWWRegister.new("b")
+        let lstate = seed + 909
+        let j: u64 = 0
+        loop {
+            if j >= 8 { break }
+            let draw = fuzz_next(mut lstate)
+            let _ = la.set("v${draw % 3}", draw % 20)
+            let _ = lb.set("w${draw % 3}", draw % 20)
+            j = j + 1
+        }
+        assert la.merged(lb).canonical_json() == lb.merged(la).canonical_json()
+        let l_peer = lb.duplicate()
+        l_peer.apply_delta(la.delta_since_state(lb))
+        assert l_peer.canonical_json() == lb.merged(la).canonical_json()
+        iter = iter + 1
+    }
+}
+
+// ---------- differential audit r3 ----------
+
+test "negative membership rejected join renew cannot freeze clock" {
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(1000)
+    assert m.join("b", 0, 1000) is .Ok(1000)
+    // Rejected renew for an unknown member at a far-future now
+    // must not latch last_now and expire every live lease.
+    assert m.renew("ghost", 1000000000, 10) is .Err(_)
+    assert m.last_now() == 0
+    assert m.can_write("a", 10)
+    // Same for a renew whose lease is expired at the claimed now:
+    // the claim is rejected, so the claimed time does not stick.
+    assert m.renew("a", 1000000000, 10) is .Err(_)
+    assert m.last_now() == 10
+    assert m.can_write("a", 10)
+    assert std.text.join(m.active_members(10), ",") == "a,b"
+    // Rejected join on an exhausted epoch likewise.
+    let exhausted = must_membership(Membership.try_new(18446744073709551615))
+    assert exhausted.join("a", 1000000000, 10) is .Err(_)
+    assert exhausted.last_now() == 0
+    assert exhausted.member_count() == 0
+}
+
+fn frontier_json_entries(start: u64, count: u64) -> Frontier {
+    let json = "{\"entries\":["
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        if i > 0 { json.push(",") }
+        json.push("{\"replica\":\"r${start + i}\",\"value\":1}")
+        i = i + 1
+    }
+    json.push("]}")
+    let parsed = Frontier.from_json(json)
+    assert parsed is .Ok(_)
+    match parsed { .Ok(f) => f.duplicate(), .Err(_) => Frontier.new() }
+}
+
+test "negative membership ack frontier past max entries rejected" {
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
+    assert m.begin_ack_round() is .Ok(1)
+    assert m.ack("a", frontier_json_entries(0, 50001), 10)
+    // A second same-round ack merging past max_entries would make
+    // the stored ack (and the whole view JSON) undecodable:
+    // rejected, previous ack kept, and the far-future now of the
+    // rejected ack does not latch.
+    assert !m.ack("a", frontier_json_entries(50001, 50001), 1000000000)
+    assert m.last_now() == 10
+    assert m.can_write("a", 10)
+    assert m.stable_frontier(10).get("r0") == 1
+    assert m.stable_frontier(10).get("r50001") == 0
+    assert Membership.from_json(m.to_json()) is .Ok(_)
+    assert m.try_to_json() is .Ok(_)
+    // One oversized ack frontier is rejected outright too.
+    let wide = frontier_json_entries(0, 50001).merged(frontier_json_entries(50001, 50001))
+    assert wide.entry_count() == 100002
+    assert wide.try_to_json() is .Err(_)
+    assert !m.ack("a", wide, 10)
+    assert m.stable_frontier(10).get("r0") == 1
+}
+
+test "negative try to json refuses state from json would reject" {
+    // Encoded form past max_json_len: 257 adds of a max-size value.
+    let s = ORSet.new("a")
+    let big = repeated_x(65536)
+    let i: u64 = 0
+    loop {
+        if i >= 257 { break }
+        s.add(big)
+        i = i + 1
+    }
+    assert s.to_json().len() > max_json_len()
+    assert ORSet.from_json(s.to_json()) is .Err(_)
+    assert s.try_to_json() is .Err(_)
+    // Entry count past max_entries after merging two capped states.
+    let left = ORSet.new("a")
+    left.add_many(numbered_values(0, 50001))
+    let right = ORSet.new("b")
+    right.add_many(numbered_values(50001, 50001))
+    let merged = left.merged(right)
+    assert merged.add_count() == 100002
+    assert merged.try_to_json() is .Err(_)
+    assert left.try_to_json() is .Ok(_)
+    // Same gate on RGA nodes merged past the cap.
+    let text = build_rga("a", 50001).merged(build_rga("b", 50001))
+    assert text.node_count() == 100002
+    assert text.try_to_json() is .Err(_)
+    // Ordinary state still round-trips through the checked form.
+    let small = ORSet.new("a")
+    small.add("apple")
+    let wire = small.try_to_json()
+    assert wire is .Ok(_)
+    let encoded = match wire { .Ok(v) => v.clone(), .Err(_) => "" }
+    assert must_or(ORSet.from_json(encoded)).equals(small)
+}
+
+test "negative json deep nesting rejected shallow unknown field kept" {
+    // Unknown fields are kept for forward compatibility...
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[],\"future\":[1,[2,[3]]]}") is .Ok(_)
+    // ...but nesting depth is bounded by the decoder: a crafted
+    // 200k-deep unknown field is an Err, never a crash.
+    let depth: u64 = 200000
+    let open = ""
+    let i: u64 = 0
+    loop {
+        if i >= depth { break }
+        open.push("[")
+        i = i + 1
+    }
+    let close = ""
+    let j: u64 = 0
+    loop {
+        if j >= depth { break }
+        close.push("]")
+        j = j + 1
+    }
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[],\"future\":${open}1${close}}") is .Err(_)
+    assert GCounter.from_json("${open}1${close}") is .Err(_)
+}
+
+test "frontier tombstone gap gc adjacent merge lww tie fence replay" {
+    // Frontier stops at a tombstone gap: adds a:1 and a:3 with the
+    // a:3 tombstone, a:2 never seen, so the ack is a=1 and a
+    // frontier delta still delivers a:2.
+    let sender = ORSet.new("a")
+    sender.add("x")
+    sender.add("y")
+    sender.add("z")
+    sender.remove("z")
+    let partial = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"b\",\"seq\":0,\"adds\":[{\"value\":\"x\",\"replica\":\"a\",\"seq\":1},{\"value\":\"z\",\"replica\":\"a\",\"seq\":3}],\"removes\":[{\"replica\":\"a\",\"seq\":3}]}"))
+    assert partial.frontier().get("a") == 1
+    partial.apply_delta(sender.delta_since(partial.frontier()))
+    assert partial.canonical_json() == sender.canonical_json()
+    // GC ranges on both sides of a live dot stay separate, then
+    // coalesce into one range when the middle tombstone compacts.
+    let s = ORSet.new("a")
+    s.add("x")
+    s.add("y")
+    s.add("z")
+    s.remove("x")
+    s.remove("z")
+    assert s.gc(frontier_of("a", 3)) == 2
+    assert s.gc_range_count() == 2
+    assert std.text.join(s.values(), ",") == "y"
+    s.remove("y")
+    assert s.gc(frontier_of("a", 3)) == 1
+    assert s.gc_range_count() == 1
+    assert s.is_empty()
+    // LWW tie at the same timestamp from the same writer resolves
+    // to the larger value both ways, delta included.
+    let la = LWWRegister.new("a")
+    la.set("apple", 10)
+    let lb = LWWRegister.new("a")
+    lb.set("pear", 10)
+    assert la.merged(lb).value() == "pear"
+    assert lb.merged(la).value() == "pear"
+    let lpeer = la.duplicate()
+    lpeer.apply_delta(lb.delta_since_state(la))
+    assert lpeer.value() == "pear"
+    lpeer.apply_delta(lb.delta_since_state(la))
+    assert lpeer.value() == "pear"
+    // Fence token replay after prune + rejoin is rejected: both
+    // steps bump the epoch past the token.
+    let m = Membership.new()
+    m.join("a", 0, 10)
+    m.join("b", 0, 1000)
+    let token = m.fence("a", 5)
+    assert token is .Ok(_)
+    let epoch = match token { .Ok(v) => v, .Err(_) => 0 }
+    assert m.validate_fence("a", epoch, 5)
+    assert m.prune_expired(10) == 1
+    assert !m.validate_fence("a", epoch, 10)
+    assert m.join("a", 10, 1000) is .Ok(_)
+    assert !m.validate_fence("a", epoch, 10)
+    assert m.fence("a", 10) is .Ok(_)
+}
+
+// ---------- differential audit r4 ----------
+
+test "negative membership ghost and stale fence checks cannot freeze clock" {
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
+    assert m.join("b", 0, 1000) is .Ok(_)
+    // Unknown-replica checks at a far-future now are rejected
+    // calls: no latch, live leases untouched.
+    assert !m.can_write("ghost", 1000000000)
+    assert !m.is_active("ghost", 1000000000)
+    assert m.fence("ghost", 1000000000) is .Err(_)
+    assert m.last_now() == 0
+    assert m.can_write("a", 10)
+    // A stale/replayed fence token likewise cannot freeze the
+    // clock for legitimate writers.
+    let epoch = m.epoch()
+    assert !m.validate_fence("a", epoch + 99, 1000000000)
+    assert !m.validate_fence("ghost", epoch, 1000000000)
+    assert m.last_now() == 10
+    assert m.validate_fence("a", epoch, 10)
+    assert std.text.join(m.active_members(10), ",") == "a,b"
+    // A prune that removes nobody does not latch either; a prune
+    // that does remove members still latches their expiry.
+    assert m.prune_expired(500) == 0
+    assert m.last_now() == 10
+    assert m.can_write("a", 10)
+    assert m.prune_expired(1000) == 2
+    assert m.last_now() == 1000
+    assert !m.can_write("a", 10)
+}
+
+test "negative membership last now max view rejected" {
+    // Crafted JSON with a bricked clock latch is an Err...
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":99,\"ack_round\":0,\"last_now\":18446744073709551615,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    // ...and a newer-epoch view observed at MAX cannot be adopted
+    // into a healthy view to freeze it.
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
+    let bricked = m.duplicate()
+    assert bricked.join("b", 0, 1000) is .Ok(_)
+    let _ = bricked.observe_time(18446744073709551615)
+    assert !m.adopt(bricked)
+    assert m.can_write("a", 10)
+    assert m.join("c", 10, 100) is .Ok(_)
+}
+
+test "negative rga seq max crafted rejected and rotation recovers" {
+    // Crafted wire state at Lamport exhaustion is an Err, never
+    // a mergeable poison for every recipient's inserts.
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551615,\"nodes\":[]}") is .Err(_)
+    // A genuine MAX-seq node merged in exhausts the current
+    // replica, but rotating to a fresh incarnation recovers
+    // (dots stay unique; convergence stays deterministic).
+    let exhausted = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[{\"replica\":\"a\",\"seq\":18446744073709551615,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}"))
+    let legit = RgaText.new("c")
+    legit.append("hi")
+    legit.merge(exhausted)
+    assert legit.try_insert(0, "y") is .Err(_)
+    let rotated = legit.with_replica("d")
+    assert rotated.try_insert(0, "y") is .Ok(1)
+    assert rotated.text().len() == 4
+    // Forking to the same exhausted replica does not recover:
+    // its dot space is spent.
+    let same = legit.with_replica("c")
+    assert same.try_insert(0, "y") is .Err(_)
+    // try_to_json refuses exhausted state instead of emitting
+    // JSON from_json would reject.
+    assert legit.try_to_json() is .Err(_)
+    assert rotated.try_to_json() is .Ok(_)
+    // The rotated restart survives the wire: decoding its JSON
+    // does not re-brick the fresh incarnation.
+    let wire = rotated.try_to_json()
+    let encoded = match wire { .Ok(v) => v.clone(), .Err(_) => "" }
+    let decoded = must_rga(RgaText.from_json(encoded))
+    assert decoded.try_insert(0, "z") is .Ok(1)
+}
+
+test "negative lww bounded delta cannot poison register" {
+    let r = LWWRegister.new("a")
+    assert r.set_bounded("legit", 100, 100, 10)
+    let attacker = LWWRegister.new("b")
+    assert attacker.set("poison", 1000000000)
+    let delta = attacker.delta_since_state(r)
+    // The bounded delta path rejects the far-future write and
+    // leaves state unchanged, so a later legit write still wins.
+    assert !r.apply_delta_bounded(delta, 100, 10)
+    assert r.value() == "legit"
+    assert r.set_bounded("later", 101, 101, 10)
+    assert r.value() == "later"
+    // An in-drift delta still applies through the bounded path.
+    let peer = LWWRegister.new("b")
+    assert peer.set("peer", 105)
+    assert r.apply_delta_bounded(peer.delta_since_state(r), 100, 10)
+    assert r.value() == "peer"
+}
+
+test "replay merge remove gc dominated state is a no-op" {
+    // Replayed/empty merges, absent removes, and empty-frontier
+    // GC leave canonical state untouched on every type (the
+    // fast paths must not change merge semantics).
+    let s = ORSet.new("a")
+    s.add_many(numbered_values(0, 100))
+    s.remove("v1")
+    let before = s.canonical_json()
+    s.merge(ORSet.new("b"))
+    s.merge(s.duplicate())
+    assert !s.remove("absent")
+    assert !s.remove("v1")
+    assert s.gc(Frontier.new()) == 0
+    assert s.canonical_json() == before
+    assert s.equals(s.duplicate())
+
+    let mv = MVRegister.new("a")
+    mv.set("red")
+    let mv_peer = mv.with_replica("b")
+    mv_peer.set("blue")
+    mv.merge(mv_peer)
+    let mv_before = mv.canonical_json()
+    mv.merge(mv.duplicate())
+    assert mv.gc(Frontier.new()) == 0
+    assert mv.canonical_json() == mv_before
+
+    let t = RgaText.new("a")
+    t.append("cat")
+    assert t.delete(1)
+    let t_before = t.canonical_json()
+    t.merge(RgaText.new("b"))
+    t.merge(t.duplicate())
+    assert t.gc(Frontier.new()) == 0
+    assert t.canonical_json() == t_before
+    assert t.text() == "ct"
+
+    let g = GCounter.new("a")
+    g.increment(5)
+    g.merge(g.duplicate())
+    g.merge(GCounter.new("b"))
+    assert g.value() == 5
+    let pn = PNCounter.new("a")
+    pn.increment(5)
+    pn.decrement(2)
+    pn.merge(pn.duplicate())
+    assert pn.value() == 3
+    let f = frontier_of("x", 7)
+    f.merge(f.duplicate())
+    assert f.get("x") == 7
+    assert f.entry_count() == 1
+}
+
+test "frontier observe and counter bump stay canonical at scale" {
+    // Sorted-insert updates keep canonical order and maxima
+    // without re-sorting: observe/bump existing and new replicas
+    // in scrambled order, then round-trip.
+    let f = Frontier.new()
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        let _ = f.observe("r${1000 - i}", i + 1)
+        i = i + 1
+    }
+    assert f.entry_count() == 1000
+    assert f.get("r1000") == 1
+    assert f.get("r1") == 1000
+    assert f.observe("r1", 5)
+    assert f.get("r1") == 1000
+    let back = Frontier.from_json(f.to_json())
+    assert back is .Ok(_)
+    let decoded = match back { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
+    assert decoded.equals(f)
+
+    let c = GCounter.new("m")
+    let j: u64 = 0
+    loop {
+        if j >= 1000 { break }
+        c.inc()
+        j = j + 1
+    }
+    assert c.count_for("m") == 1000
+    assert c.value() == 1000
+}
+
+// ---------- signed envelope / residual hardening (r5) ----------
+
+fn fake_signing_key() -> str {
+    // Fake test credential assembled from fragments, never a real key.
+    let a = "fake-"
+    let b = "test-"
+    let c = "signing-"
+    let d = "key-0001"
+    "${a}${b}${c}${d}"
+}
+
+fn must_signed(r: Result<str, str>) -> str {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.clone(), .Err(_) => "" }
+}
+
+test "negative crafted gc range max hi rejected unsigned" {
+    // 1..=MAX would prune every present/future dot of the replica.
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551615}]}") is .Err(_)
+    assert MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"evil\",\"seq\":0,\"entries\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551615}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"evil\",\"seq\":0,\"nodes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551615}]}") is .Err(_)
+}
+
+test "negative signed or-set crafted gc range and tamper rejected" {
+    let key = fake_signing_key()
+    let victim = ORSet.new("victim")
+    victim.add("keep")
+    // Honest signed state round-trips and merges.
+    let envelope = must_signed(victim.to_signed_json(key, "doc-1"))
+    let received = must_or(ORSet.from_signed_json(key, "victim", "doc-1", envelope))
+    assert received.contains("keep")
+    // Tampered payload (value swapped inside the envelope): MAC fails.
+    let tampered = envelope.replace("keep", "evil")
+    assert ORSet.from_signed_json(key, "victim", "doc-1", tampered) is .Err(_)
+    // Wrong key, wrong sender, wrong context (cross-document replay).
+    assert ORSet.from_signed_json("wrong-test-key-0002", "victim", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json(key, "mallory", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json(key, "victim", "doc-2", envelope) is .Err(_)
+    // Short key refused on both sides.
+    assert victim.to_signed_json("short", "doc-1") is .Err(_)
+    assert ORSet.from_signed_json("short", "victim", "doc-1", envelope) is .Err(_)
+    // Unsigned crafted GC range below MAX is still well-formed state:
+    // bounded validation is not authentication, only the signed
+    // path above stops an outsider. Pin that honestly.
+    let crafted = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":1000000}]}"))
+    let unsigned_victim = ORSet.new("victim")
+    unsigned_victim.add("keep")
+    unsigned_victim.merge(crafted)
+    assert !unsigned_victim.contains("keep")
+}
+
+test "negative signed envelope kind splice and sender peek" {
+    let key = fake_signing_key()
+    let s = ORSet.new("a")
+    s.add("x")
+    let envelope = must_signed(s.to_signed_json(key, "doc-1"))
+    // Same payload presented as another type: kind binding rejects.
+    assert MVRegister.from_signed_json(key, "a", "doc-1", envelope) is .Err(_)
+    assert verify_envelope(key, "mv_register", "a", "doc-1", envelope) is .Err(_)
+    // Peek is for per-replica key selection only.
+    let peek = signed_envelope_sender(envelope)
+    assert peek is .Ok("a")
+    assert signed_envelope_sender("not json") is .Err(_)
+    assert signed_envelope_sender("") is .Err(_)
+}
+
+test "negative signed lww writer spoof rejected" {
+    let key = fake_signing_key()
+    let real = LWWRegister.with_value("victim", "real", 100)
+    let envelope = must_signed(real.to_signed_json(key, "doc-1"))
+    let received = must_lww(LWWRegister.from_signed_json(key, "victim", "doc-1", envelope))
+    assert received.value() == "real"
+    assert received.writer() == "victim"
+    // Spoofed writer signed as someone else: writer != sender.
+    let spoof_state = "{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"fake\",\"timestamp\":100,\"writer\":\"zzzz\"}"
+    let spoof_envelope = must_signed(sign_envelope(key, "lww_register", "evil", "doc-1", spoof_state))
+    assert LWWRegister.from_signed_json(key, "", "doc-1", spoof_envelope) is .Err(_)
+    assert LWWRegister.from_signed_json(key, "zzzz", "doc-1", spoof_envelope) is .Err(_)
+    // Tampered value fails the MAC; unset register cannot sign.
+    assert LWWRegister.from_signed_json(key, "victim", "doc-1", envelope.replace("real", "fake")) is .Err(_)
+    assert LWWRegister.new("victim").to_signed_json(key, "doc-1") is .Err(_)
+}
+
+test "negative signed ack lying replay and max frontier rejected" {
+    let key = fake_signing_key()
+    let m = Membership.new()
+    let _ = m.join("a", 0, 1000)
+    let _ = m.join("b", 0, 1000)
+    let _ = m.begin_ack_round()
+    let frontier = Frontier.new()
+    let _ = frontier.observe("a", 1)
+    // Honest signed acks from both members gate GC.
+    let ack_a = must_signed(sign_ack_envelope(key, "a", m.epoch(), m.ack_round(), frontier))
+    let ack_b = must_signed(sign_ack_envelope(key, "b", m.epoch(), m.ack_round(), frontier))
+    assert m.ack_signed(key, ack_a, 10)
+    assert m.ack_signed(key, ack_b, 10)
+    assert m.stable_frontier(10).get("a") == 1
+    // Wrong key / tampered frontier: nothing recorded next round.
+    let _ = m.begin_ack_round()
+    let ack_a2 = must_signed(sign_ack_envelope(key, "a", m.epoch(), m.ack_round(), frontier))
+    assert !m.ack_signed("wrong-test-key-0002", ack_a2, 10)
+    assert m.stable_frontier(10).is_empty()
+    // Replay of the previous round's ack: context binding rejects.
+    assert !m.ack_signed(key, ack_a, 10)
+    assert m.stable_frontier(10).is_empty()
+    // MAX ack frontier is the exhaustion sentinel, signed or not.
+    let lie = Frontier.new()
+    let _ = lie.observe("a", 18446744073709551615)
+    assert sign_ack_envelope(key, "a", m.epoch(), m.ack_round(), lie) is .Err(_)
+    assert !m.ack("a", lie, 10)
+    assert Frontier.from_json("{\"entries\":[{\"replica\":\"a\",\"value\":18446744073709551615}]}") is .Err(_)
+    assert lie.try_to_json() is .Err(_)
+}
+
+test "signed counters mv rga round trip" {
+    let key = fake_signing_key()
+    let g = GCounter.new("a")
+    g.increment(3)
+    let g_back = must_g(GCounter.from_signed_json(key, "a", "doc-1", must_signed(g.to_signed_json(key, "doc-1"))))
+    assert g_back.value() == 3
+    let pn = PNCounter.new("a")
+    pn.increment(5)
+    pn.decrement(2)
+    let pn_back = must_pn(PNCounter.from_signed_json(key, "a", "doc-1", must_signed(pn.to_signed_json(key, "doc-1"))))
+    assert pn_back.value() == 3
+    let mv = MVRegister.new("a")
+    mv.set("one")
+    let mv_back = must_mv(MVRegister.from_signed_json(key, "a", "doc-1", must_signed(mv.to_signed_json(key, "doc-1"))))
+    assert mv_back.values().len() == 1
+    let text = RgaText.new("a")
+    text.append("hi")
+    let text_back = must_rga(RgaText.from_signed_json(key, "a", "doc-1", must_signed(text.to_signed_json(key, "doc-1"))))
+    assert text_back.text() == "hi"
+    // Cross-context replay rejected for every type.
+    assert GCounter.from_signed_json(key, "a", "doc-2", must_signed(g.to_signed_json(key, "doc-1"))) is .Err(_)
+}
+
+// ---------- per-replica Ed25519 envelope (r6) ----------
+
+fn fake_ed25519_seed(base: u64) -> [u8; 32] {
+    // Fake test credential assembled from fragments, never a real
+    // seed: two halves derived from the caller's fragment base.
+    let seed: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let first = base + 1
+    let second = base + 101
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        seed[i] = (first + i).to_u8()
+        seed[16 + i] = (second + i).to_u8()
+        i = i + 1
+    }
+    seed
+}
+
+fn repeated_zero(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        out.push("0")
+        i = i + 1
+    }
+    out
+}
+
+test "negative ed25519 or-set tamper wrong key sender context rejected" {
+    let alice_seed = fake_ed25519_seed(10)
+    let mallory_seed = fake_ed25519_seed(60)
+    let alice_pub = ed25519_public_key_hex(alice_seed)
+    let mallory_pub = ed25519_public_key_hex(mallory_seed)
+    assert alice_pub.len() == 64
+    assert alice_pub != mallory_pub
+    let victim = ORSet.new("alice")
+    victim.add("keep")
+    // Honest per-replica signed state round-trips and merges.
+    let envelope = must_signed(victim.to_signed_json_ed25519(alice_seed, "doc-1"))
+    let peek = ed25519_envelope_sender(envelope)
+    assert peek is .Ok("alice")
+    let received = must_or(ORSet.from_signed_json_ed25519(alice_pub, "alice", "doc-1", envelope))
+    assert received.contains("keep")
+    // Tampered payload, wrong pinned key, wrong sender, wrong
+    // context (cross-document replay), cross-type splice.
+    assert ORSet.from_signed_json_ed25519(alice_pub, "alice", "doc-1", envelope.replace("keep", "evil")) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(mallory_pub, "alice", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(alice_pub, "mallory", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(alice_pub, "alice", "doc-2", envelope) is .Err(_)
+    assert MVRegister.from_signed_json_ed25519(alice_pub, "alice", "doc-1", envelope) is .Err(_)
+    // No accept-any-sender form, unlike the HMAC group path.
+    assert verify_envelope_ed25519(alice_pub, "or_set", "", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(alice_pub, "", "doc-1", envelope) is .Err(_)
+    // Mallory signing *as* alice fails against alice's pinned key:
+    // the per-replica property the shared HMAC key cannot give.
+    let forged = must_signed(sign_envelope_ed25519(mallory_seed, "or_set", "alice", "doc-1", must_signed(victim.try_to_json())))
+    assert ORSet.from_signed_json_ed25519(alice_pub, "alice", "doc-1", forged) is .Err(_)
+    // Cross-protocol splice: neither envelope verifies on the
+    // other path, even with valid credentials for that path.
+    let hmac_key = fake_signing_key()
+    assert verify_envelope(hmac_key, "or_set", "alice", "doc-1", envelope) is .Err(_)
+    let hmac_envelope = must_signed(victim.to_signed_json(hmac_key, "doc-1"))
+    assert verify_envelope_ed25519(alice_pub, "or_set", "alice", "doc-1", hmac_envelope) is .Err(_)
+    assert ed25519_envelope_sender(hmac_envelope) is .Err(_)
+    assert signed_envelope_sender(envelope) is .Err(_)
+    // Malformed / small-order pinned keys fail closed.
+    assert ORSet.from_signed_json_ed25519("abcd", "alice", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(repeated_zero(64), "alice", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519("01${repeated_zero(62)}", "alice", "doc-1", envelope) is .Err(_)
+    assert ORSet.from_signed_json_ed25519("zz${repeated_zero(62)}", "alice", "doc-1", envelope) is .Err(_)
+    // Invalid sign inputs.
+    assert sign_envelope_ed25519(alice_seed, "", "alice", "doc-1", "{}") is .Err(_)
+    assert sign_envelope_ed25519(alice_seed, "or_set", "", "doc-1", "{}") is .Err(_)
+}
+
+test "negative ed25519 alg confusion and non-canonical signature rejected" {
+    let seed = fake_ed25519_seed(10)
+    let pub_hex = ed25519_public_key_hex(seed)
+    let s = ORSet.new("alice")
+    s.add("keep")
+    let envelope = must_signed(s.to_signed_json_ed25519(seed, "doc-1"))
+    // Alg confusion: the pinned alg is part of the envelope.
+    assert ORSet.from_signed_json_ed25519(pub_hex, "alice", "doc-1",
+        envelope.replace("\"alg\":\"ed25519\"", "\"alg\":\"none\"")) is .Err(_)
+    assert ed25519_envelope_sender(
+        envelope.replace("\"alg\":\"ed25519\"", "\"alg\":\"HS256\"")) is .Err(_)
+    // Extract the real signature to build canonicality attacks.
+    let parsed = try std.json.decode<Ed25519Envelope>(envelope)
+    assert parsed is .Ok(_)
+    let sig = match parsed { .Ok(v) => v.signature.clone(), .Err(_) => "" }
+    assert sig.len() == 128
+    // All-zero signature: small-order R, S = 0.
+    assert ORSet.from_signed_json_ed25519(pub_hex, "alice", "doc-1",
+        envelope.replace(sig, repeated_zero(128))) is .Err(_)
+    // S >= L (all-ones S over the real R) is non-canonical.
+    let big_s = "${sig[0..64]}ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert ORSet.from_signed_json_ed25519(pub_hex, "alice", "doc-1",
+        envelope.replace(sig, big_s)) is .Err(_)
+    // Truncated / non-hex signature encodings.
+    assert ORSet.from_signed_json_ed25519(pub_hex, "alice", "doc-1",
+        envelope.replace(sig, sig[0..126])) is .Err(_)
+    assert ORSet.from_signed_json_ed25519(pub_hex, "alice", "doc-1",
+        envelope.replace(sig, "zz${repeated_zero(126)}")) is .Err(_)
+}
+
+test "ed25519 counters mv rga lww round trip and writer spoof rejected" {
+    let seed = fake_ed25519_seed(10)
+    let pub_hex = ed25519_public_key_hex(seed)
+    let g = GCounter.new("alice")
+    g.increment(3)
+    let g_back = must_g(GCounter.from_signed_json_ed25519(pub_hex, "alice", "doc-1", must_signed(g.to_signed_json_ed25519(seed, "doc-1"))))
+    assert g_back.value() == 3
+    let pn = PNCounter.new("alice")
+    pn.increment(5)
+    pn.decrement(2)
+    let pn_back = must_pn(PNCounter.from_signed_json_ed25519(pub_hex, "alice", "doc-1", must_signed(pn.to_signed_json_ed25519(seed, "doc-1"))))
+    assert pn_back.value() == 3
+    let mv = MVRegister.new("alice")
+    mv.set("one")
+    let mv_back = must_mv(MVRegister.from_signed_json_ed25519(pub_hex, "alice", "doc-1", must_signed(mv.to_signed_json_ed25519(seed, "doc-1"))))
+    assert mv_back.values().len() == 1
+    let text = RgaText.new("alice")
+    text.append("hi")
+    let text_back = must_rga(RgaText.from_signed_json_ed25519(pub_hex, "alice", "doc-1", must_signed(text.to_signed_json_ed25519(seed, "doc-1"))))
+    assert text_back.text() == "hi"
+    let real = LWWRegister.with_value("alice", "real", 100)
+    let envelope = must_signed(real.to_signed_json_ed25519(seed, "doc-1"))
+    let received = must_lww(LWWRegister.from_signed_json_ed25519(pub_hex, "alice", "doc-1", envelope))
+    assert received.value() == "real"
+    assert received.writer() == "alice"
+    // Spoofed writer signed by its real owner: writer != sender.
+    let spoof_state = "{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"alice\",\"value\":\"fake\",\"timestamp\":100,\"writer\":\"victim\"}"
+    let spoof_envelope = must_signed(sign_envelope_ed25519(seed, "lww_register", "alice", "doc-1", spoof_state))
+    assert LWWRegister.from_signed_json_ed25519(pub_hex, "alice", "doc-1", spoof_envelope) is .Err(_)
+    assert LWWRegister.from_signed_json_ed25519(pub_hex, "victim", "doc-1", spoof_envelope) is .Err(_)
+    assert LWWRegister.new("alice").to_signed_json_ed25519(seed, "doc-1") is .Err(_)
+    assert GCounter.from_signed_json_ed25519(pub_hex, "alice", "doc-2", must_signed(g.to_signed_json_ed25519(seed, "doc-1"))) is .Err(_)
+}
+
+test "negative ed25519 ack impersonation and replay rejected" {
+    let alice_seed = fake_ed25519_seed(10)
+    let bob_seed = fake_ed25519_seed(35)
+    let mallory_seed = fake_ed25519_seed(60)
+    let alice_pub = ed25519_public_key_hex(alice_seed)
+    let bob_pub = ed25519_public_key_hex(bob_seed)
+    let m = Membership.new()
+    let _ = m.join("alice", 0, 1000)
+    let _ = m.join("bob", 0, 1000)
+    let _ = m.begin_ack_round()
+    let frontier = Frontier.new()
+    let _ = frontier.observe("alice", 1)
+    // Honest per-member signed acks gate GC.
+    let ack_alice = must_signed(sign_ack_envelope_ed25519(alice_seed, "alice", m.epoch(), m.ack_round(), frontier))
+    let ack_bob = must_signed(sign_ack_envelope_ed25519(bob_seed, "bob", m.epoch(), m.ack_round(), frontier))
+    assert m.ack_signed_ed25519(alice_pub, "alice", ack_alice, 10)
+    assert m.ack_signed_ed25519(bob_pub, "bob", ack_bob, 10)
+    assert m.stable_frontier(10).get("alice") == 1
+    // Next round: mallory's seed acking as alice, bob's ack
+    // presented as alice's, and replay of alice's old ack all fail
+    // and record nothing.
+    let _ = m.begin_ack_round()
+    let forged = must_signed(sign_ack_envelope_ed25519(mallory_seed, "alice", m.epoch(), m.ack_round(), frontier))
+    assert !m.ack_signed_ed25519(alice_pub, "alice", forged, 10)
+    let ack_bob2 = must_signed(sign_ack_envelope_ed25519(bob_seed, "bob", m.epoch(), m.ack_round(), frontier))
+    assert !m.ack_signed_ed25519(bob_pub, "alice", ack_bob2, 10)
+    assert !m.ack_signed_ed25519(alice_pub, "alice", ack_alice, 10)
+    assert m.stable_frontier(10).is_empty()
+    // MAX ack frontier is the exhaustion sentinel, signed or not.
+    let lie = Frontier.new()
+    let _ = lie.observe("alice", 18446744073709551615)
+    assert sign_ack_envelope_ed25519(alice_seed, "alice", m.epoch(), m.ack_round(), lie) is .Err(_)
+}
+
+test "audit gc acknowledged keeps parent of concurrent insert" {
+    // "axy": x is deleted and acked, but y anchors on x, so GC
+    // must keep the tombstone; a concurrent insert anchored on x
+    // then lands after a, not orphaned at the head.
+    let t = RgaText.new("a")
+    t.append("axy")
+    let peer = t.with_replica("b")
+    assert peer.try_insert(2, "Z") is .Ok(1)
+    assert t.delete(1)
+    assert t.text() == "ay"
+    let ack = Frontier.new()
+    ack.observe("a", 3)
+    assert t.gc_acknowledged([ack]) == 0
+    assert t.tombstone_count() == 1
+    t.merge(peer)
+    assert t.text() == "aZy"
+    assert peer.merged(t).text() == "aZy"
 }
