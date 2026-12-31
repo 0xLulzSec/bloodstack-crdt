@@ -1,0 +1,53 @@
+namespace bloodstack_crdt
+
+// Example: two replicas edit offline, exchange JSON state, and merge.
+// Every merge below lands on the same value in either order.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // G-Counter: concurrent increments all count.
+    let likes_a = GCounter.new("phone")
+    likes_a.increment(3)
+    let likes_b = GCounter.new("laptop")
+    likes_b.increment(4)
+    likes_a.merge(likes_b)
+    std.sys.Stdio.write_out("likes: ${likes_a.value()}\n")?
+
+    // PN-Counter: increments and decrements from both sides.
+    let stock_a = PNCounter.new("phone")
+    stock_a.increment(10)
+    stock_a.decrement(2)
+    let stock_b = PNCounter.new("laptop")
+    stock_b.decrement(5)
+    stock_a.merge(stock_b)
+    std.sys.Stdio.write_out("stock: ${stock_a.value()}\n")?
+
+    // LWW-Register: the later timestamp wins, ties break by writer.
+    let title_a = LWWRegister.with_value("phone", "Draft", 100)
+    let title_b = LWWRegister.with_value("laptop", "Final", 120)
+    title_a.merge(title_b)
+    std.sys.Stdio.write_out("title: ${title_a.value()} (by ${title_a.writer()})\n")?
+
+    // OR-Set: a remove only retires the adds it observed, so the
+    // concurrent re-add of "apple" survives.
+    let cart_a = ORSet.new("phone")
+    cart_a.add("apple")
+    cart_a.add("pear")
+    let cart_b = cart_a.with_replica("laptop")
+    cart_a.remove("apple")
+    cart_b.add("apple")
+    cart_b.add("plum")
+    cart_a.merge(cart_b)
+    std.sys.Stdio.write_out("cart: ${std.text.join(cart_a.values(), ", ")}\n")?
+
+    // RGA text: concurrent inserts after the same character converge.
+    let note_a = RgaText.new("phone")
+    note_a.append("cat")
+    let note_b = note_a.with_replica("laptop")
+    note_a.insert(1, "Y")
+    note_b.insert(1, "X")
+    let wire = note_b.to_json()
+    let received = RgaText.from_json(wire)
+    if received is .Ok(state) { note_a.merge(state) }
+    std.sys.Stdio.write_out("note: ${note_a.text()}\n")?
+    std.sys.Stdio.write_out("note json: ${note_a.to_json()}\n")?
+}

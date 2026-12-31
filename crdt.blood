@@ -1,0 +1,1103 @@
+namespace bloodstack_crdt
+
+// Conflict-free replicated data types in pure Blood.
+//
+// Every type here is a state-based CRDT: replicas edit locally, ship
+// their whole state (usually as JSON via to_json), and merge states in
+// any order, any number of times. Merge is commutative, associative,
+// and idempotent, so replicas that have seen the same updates converge
+// to the same value without coordination.
+//
+// Replica ids must be unique per concurrent writer and stable for the
+// lifetime of a replica. Two live writers sharing one replica id can
+// mint colliding dots and lose updates, exactly as in every CRDT.
+
+/// A dot identifies one event minted by one replica: (replica, seq).
+/// The root dot ("", 0) is the sentinel parent of a text sequence.
+@derive(std.Json, std.Eq)
+pub struct Dot {
+    pub replica: str
+    pub seq: u64
+}
+
+pub fn dot(replica: str, seq: u64) -> Dot {
+    Dot { replica: replica.clone(), seq: seq }
+}
+
+pub fn root_dot() -> Dot {
+    Dot { replica: "", seq: 0 }
+}
+
+pub fn Dot.is_root(d: Dot) -> bool {
+    d.seq == 0 && d.replica.is_empty()
+}
+
+pub fn Dot.equals(a: Dot, b: Dot) -> bool {
+    a.seq == b.seq && a.replica == b.replica
+}
+
+// ---------- shared helpers ----------
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// One replica's contribution to a counter. Wire type: it appears in
+/// the JSON form of GCounter and PNCounter.
+@derive(std.Json)
+pub struct CountEntry {
+    pub replica: str
+    pub value: u64
+}
+
+fn clone_count_entry(e: CountEntry) -> CountEntry {
+    CountEntry { replica: e.replica.clone(), value: e.value }
+}
+
+fn copy_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
+    let out = Vec.new<CountEntry>()
+    for e in entries {
+        out.push(CountEntry { replica: e.replica.clone(), value: e.value })
+    }
+    out
+}
+
+/// Canonical counter state: sorted by replica, one entry per replica
+/// holding the largest value seen for it, zero entries dropped.
+fn normalize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
+    let sorted = copy_counts(entries)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.value < y.value { return .Less }
+        if x.value > y.value { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<CountEntry>()
+    for e in sorted {
+        if e.value == 0 { continue }
+        if out.len() > 0 && out[out.len() - 1].replica == e.replica {
+            // Sorted ascending by value within a replica, so the last
+            // entry for a replica is the largest; replace in place by
+            // rebuilding the tail.
+            let kept = Vec.new<CountEntry>()
+            let i: u64 = 0
+            loop {
+                if i + 1 >= out.len() { break }
+                kept.push(CountEntry { replica: out[i].replica.clone(), value: out[i].value })
+                i = i + 1
+            }
+            kept.push(CountEntry { replica: e.replica.clone(), value: e.value })
+            out.clear()
+            for k in kept { out.push(clone_count_entry(k)) }
+        } else {
+            out.push(CountEntry { replica: e.replica.clone(), value: e.value })
+        }
+    }
+    out
+}
+
+fn merge_counts(a: Vec<CountEntry>, b: Vec<CountEntry>) -> Vec<CountEntry> {
+    let both = copy_counts(a)
+    for e in b {
+        both.push(CountEntry { replica: e.replica.clone(), value: e.value })
+    }
+    normalize_counts(both)
+}
+
+fn counts_value(entries: Vec<CountEntry>) -> u64 {
+    let total: u64 = 0
+    for e in entries { total = saturating_add_u64(total, e.value) }
+    total
+}
+
+fn counts_for(entries: Vec<CountEntry>, replica: str) -> u64 {
+    for e in entries {
+        if e.replica == replica { return e.value }
+    }
+    0
+}
+
+fn bump_count(entries: Vec<CountEntry>, replica: str, by: u64) -> Vec<CountEntry> {
+    let next = copy_counts(entries)
+    next.push(CountEntry {
+        replica: replica.clone(),
+        value: saturating_add_u64(counts_for(entries, replica), by),
+    })
+    normalize_counts(next)
+}
+
+fn counts_equal(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
+    let left = normalize_counts(a)
+    let right = normalize_counts(b)
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= left.len() { break }
+        if left[i].replica != right[i].replica || left[i].value != right[i].value {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn counts_valid(entries: Vec<CountEntry>) -> bool {
+    for e in entries {
+        if e.replica.is_empty() { return false }
+    }
+    true
+}
+
+// ---------- G-Counter ----------
+
+/// Grow-only counter. Each replica owns one slot and only ever raises
+/// it; merge takes the per-replica maximum. The value is the sum of
+/// all slots, so concurrent increments all count.
+@derive(std.Json)
+pub struct GCounter {
+    version: u64
+    kind: str
+    replica: str
+    counts: Vec<CountEntry>
+}
+
+pub fn GCounter.new(replica: str) -> GCounter {
+    GCounter { version: 1, kind: "g_counter", replica: replica.clone(), counts: Vec.new<CountEntry>() }
+}
+
+pub fn GCounter.replica(c: GCounter) -> str { c.replica.clone() }
+
+pub fn GCounter.duplicate(c: GCounter) -> GCounter {
+    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: copy_counts(c.counts) }
+}
+
+/// Same replicated state, retargeted at a new local replica id. Use
+/// this to fork a decoded state into a fresh writer.
+pub fn GCounter.with_replica(c: GCounter, replica: str) -> GCounter {
+    let out = c.duplicate()
+    out.replica = replica.clone()
+    out
+}
+
+pub fn GCounter.increment(mut c: GCounter, by: u64) {
+    if by == 0 || c.replica.is_empty() { return }
+    c.counts = bump_count(c.counts, c.replica, by)
+}
+
+pub fn GCounter.inc(mut c: GCounter) { c.increment(1) }
+
+pub fn GCounter.value(c: GCounter) -> u64 { counts_value(c.counts) }
+
+pub fn GCounter.count_for(c: GCounter, replica: str) -> u64 {
+    counts_for(c.counts, replica)
+}
+
+pub fn GCounter.merge(mut c: GCounter, other: GCounter) {
+    c.counts = merge_counts(c.counts, other.counts)
+}
+
+/// A merged copy; neither input changes.
+pub fn GCounter.merged(c: GCounter, other: GCounter) -> GCounter {
+    let out = c.duplicate()
+    out.merge(other)
+    out
+}
+
+/// Compares replicated state only, not the local replica id, so
+/// a.merged(b).equals(b.merged(a)) holds.
+pub fn GCounter.equals(c: GCounter, other: GCounter) -> bool {
+    counts_equal(c.counts, other.counts)
+}
+
+pub fn GCounter.to_json(c: GCounter) -> str {
+    let out = c.duplicate()
+    out.counts = normalize_counts(out.counts)
+    std.json.encode(out)
+}
+
+pub fn GCounter.from_json(json: str) -> Result<GCounter, str> {
+    let parsed = try std.json.decode<GCounter>(json)
+    if parsed is .Err(_) { return .Err("invalid g_counter JSON") }
+    let c = match parsed { .Ok(v) => v, .Err(_) => GCounter.new("invalid") }
+    if c.version != 1 || c.kind != "g_counter" { return .Err("unsupported g_counter version or kind") }
+    if c.replica.is_empty() { return .Err("g_counter replica must not be empty") }
+    if !counts_valid(c.counts) { return .Err("g_counter entry replica must not be empty") }
+    c.counts = normalize_counts(c.counts)
+    .Ok(c)
+}
+
+// ---------- PN-Counter ----------
+
+/// Counter that goes up and down: two grow-only halves, one for
+/// increments and one for decrements. Merge takes the per-replica
+/// maximum of each half; the value is positive minus negative and may
+/// go below zero.
+@derive(std.Json)
+pub struct PNCounter {
+    version: u64
+    kind: str
+    replica: str
+    positive: Vec<CountEntry>
+    negative: Vec<CountEntry>
+}
+
+pub fn PNCounter.new(replica: str) -> PNCounter {
+    PNCounter {
+        version: 1,
+        kind: "pn_counter",
+        replica: replica.clone(),
+        positive: Vec.new<CountEntry>(),
+        negative: Vec.new<CountEntry>(),
+    }
+}
+
+pub fn PNCounter.replica(c: PNCounter) -> str { c.replica.clone() }
+
+pub fn PNCounter.duplicate(c: PNCounter) -> PNCounter {
+    PNCounter {
+        version: 1,
+        kind: "pn_counter",
+        replica: c.replica.clone(),
+        positive: copy_counts(c.positive),
+        negative: copy_counts(c.negative),
+    }
+}
+
+pub fn PNCounter.with_replica(c: PNCounter, replica: str) -> PNCounter {
+    let out = c.duplicate()
+    out.replica = replica.clone()
+    out
+}
+
+pub fn PNCounter.increment(mut c: PNCounter, by: u64) {
+    if by == 0 || c.replica.is_empty() { return }
+    c.positive = bump_count(c.positive, c.replica, by)
+}
+
+pub fn PNCounter.decrement(mut c: PNCounter, by: u64) {
+    if by == 0 || c.replica.is_empty() { return }
+    c.negative = bump_count(c.negative, c.replica, by)
+}
+
+pub fn PNCounter.inc(mut c: PNCounter) { c.increment(1) }
+pub fn PNCounter.dec(mut c: PNCounter) { c.decrement(1) }
+
+pub fn PNCounter.positive_value(c: PNCounter) -> u64 { counts_value(c.positive) }
+pub fn PNCounter.negative_value(c: PNCounter) -> u64 { counts_value(c.negative) }
+
+/// Positive minus negative, saturated to the i64 range.
+pub fn PNCounter.value(c: PNCounter) -> i64 {
+    let pos = c.positive_value()
+    let neg = c.negative_value()
+    if pos >= neg {
+        let diff = pos - neg
+        if diff > 9223372036854775807 { return std.i64.MAX }
+        return diff.to_i64()
+    }
+    let diff = neg - pos
+    if diff > 9223372036854775808 { return std.i64.MIN }
+    if diff == 9223372036854775808 { return std.i64.MIN }
+    0 - diff.to_i64()
+}
+
+pub fn PNCounter.merge(mut c: PNCounter, other: PNCounter) {
+    c.positive = merge_counts(c.positive, other.positive)
+    c.negative = merge_counts(c.negative, other.negative)
+}
+
+pub fn PNCounter.merged(c: PNCounter, other: PNCounter) -> PNCounter {
+    let out = c.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn PNCounter.equals(c: PNCounter, other: PNCounter) -> bool {
+    counts_equal(c.positive, other.positive) && counts_equal(c.negative, other.negative)
+}
+
+pub fn PNCounter.to_json(c: PNCounter) -> str {
+    let out = c.duplicate()
+    out.positive = normalize_counts(out.positive)
+    out.negative = normalize_counts(out.negative)
+    std.json.encode(out)
+}
+
+pub fn PNCounter.from_json(json: str) -> Result<PNCounter, str> {
+    let parsed = try std.json.decode<PNCounter>(json)
+    if parsed is .Err(_) { return .Err("invalid pn_counter JSON") }
+    let c = match parsed { .Ok(v) => v, .Err(_) => PNCounter.new("invalid") }
+    if c.version != 1 || c.kind != "pn_counter" { return .Err("unsupported pn_counter version or kind") }
+    if c.replica.is_empty() { return .Err("pn_counter replica must not be empty") }
+    if !counts_valid(c.positive) || !counts_valid(c.negative) {
+        return .Err("pn_counter entry replica must not be empty")
+    }
+    c.positive = normalize_counts(c.positive)
+    c.negative = normalize_counts(c.negative)
+    .Ok(c)
+}
+
+// ---------- LWW-Register ----------
+
+/// Last-writer-wins register holding one string. Each write carries a
+/// caller-supplied timestamp; merge keeps the write with the larger
+/// (timestamp, writer, value) tuple, so ties resolve the same way on
+/// every replica. Supply timestamps from a monotonic source (a logical
+/// clock, or wall time in a fixed unit) per writer.
+@derive(std.Json)
+pub struct LWWRegister {
+    version: u64
+    kind: str
+    replica: str
+    value: str
+    timestamp: u64
+    writer: str
+}
+
+pub fn LWWRegister.new(replica: str) -> LWWRegister {
+    LWWRegister { version: 1, kind: "lww_register", replica: replica.clone(), value: "", timestamp: 0, writer: "" }
+}
+
+pub fn LWWRegister.with_value(replica: str, value: str, timestamp: u64) -> LWWRegister {
+    let r = LWWRegister.new(replica)
+    r.set(value, timestamp)
+    r
+}
+
+pub fn LWWRegister.replica(r: LWWRegister) -> str { r.replica.clone() }
+pub fn LWWRegister.value(r: LWWRegister) -> str { r.value.clone() }
+pub fn LWWRegister.timestamp(r: LWWRegister) -> u64 { r.timestamp }
+pub fn LWWRegister.writer(r: LWWRegister) -> str { r.writer.clone() }
+pub fn LWWRegister.is_set(r: LWWRegister) -> bool { !r.writer.is_empty() }
+
+pub fn LWWRegister.duplicate(r: LWWRegister) -> LWWRegister {
+    LWWRegister {
+        version: 1,
+        kind: "lww_register",
+        replica: r.replica.clone(),
+        value: r.value.clone(),
+        timestamp: r.timestamp,
+        writer: r.writer.clone(),
+    }
+}
+
+pub fn LWWRegister.with_replica(r: LWWRegister, replica: str) -> LWWRegister {
+    let out = r.duplicate()
+    out.replica = replica.clone()
+    out
+}
+
+/// True when (timestamp, writer, value) beats the stored write.
+fn lww_wins(r: LWWRegister, value: str, timestamp: u64, writer: str) -> bool {
+    if timestamp != r.timestamp { return timestamp > r.timestamp }
+    if writer != r.writer { return writer > r.writer }
+    value > r.value
+}
+
+/// Write locally. Returns true when the write was applied; a write
+/// that loses to the stored one (older timestamp, or a lost tie)
+/// changes nothing and returns false.
+pub fn LWWRegister.set(mut r: LWWRegister, value: str, timestamp: u64) -> bool {
+    if r.replica.is_empty() { return false }
+    if r.is_set() && !lww_wins(r, value, timestamp, r.replica) { return false }
+    if !r.is_set() && timestamp == 0 && value.is_empty() {
+        // Still record the writer so is_set and merge stay meaningful.
+        r.value = value.clone()
+        r.timestamp = timestamp
+        r.writer = r.replica.clone()
+        return true
+    }
+    r.value = value.clone()
+    r.timestamp = timestamp
+    r.writer = r.replica.clone()
+    true
+}
+
+pub fn LWWRegister.merge(mut r: LWWRegister, other: LWWRegister) {
+    if !other.is_set() { return }
+    if !r.is_set() || lww_wins(r, other.value, other.timestamp, other.writer) {
+        r.value = other.value.clone()
+        r.timestamp = other.timestamp
+        r.writer = other.writer.clone()
+    }
+}
+
+pub fn LWWRegister.merged(r: LWWRegister, other: LWWRegister) -> LWWRegister {
+    let out = r.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn LWWRegister.equals(r: LWWRegister, other: LWWRegister) -> bool {
+    r.value == other.value && r.timestamp == other.timestamp && r.writer == other.writer
+}
+
+pub fn LWWRegister.to_json(r: LWWRegister) -> str {
+    std.json.encode(r.duplicate())
+}
+
+pub fn LWWRegister.from_json(json: str) -> Result<LWWRegister, str> {
+    let parsed = try std.json.decode<LWWRegister>(json)
+    if parsed is .Err(_) { return .Err("invalid lww_register JSON") }
+    let r = match parsed { .Ok(v) => v, .Err(_) => LWWRegister.new("invalid") }
+    if r.version != 1 || r.kind != "lww_register" { return .Err("unsupported lww_register version or kind") }
+    if r.replica.is_empty() { return .Err("lww_register replica must not be empty") }
+    if r.writer.is_empty() && (r.timestamp != 0 || !r.value.is_empty()) {
+        return .Err("lww_register write without a writer")
+    }
+    .Ok(r)
+}
+
+// ---------- OR-Set ----------
+
+/// One observed add in an OR-Set: a value plus the dot that added it.
+/// Wire type: it appears in the JSON form of ORSet.
+@derive(std.Json)
+pub struct OrEntry {
+    pub value: str
+    pub replica: str
+    pub seq: u64
+}
+
+/// Observed-remove set of strings. Each add mints a fresh dot; remove
+/// tombstones exactly the dots observed for that value, so a
+/// concurrent add of the same value survives a remove that never saw
+/// it (add-wins). Re-adding a removed value mints a new dot and the
+/// value returns.
+@derive(std.Json)
+pub struct ORSet {
+    version: u64
+    kind: str
+    replica: str
+    seq: u64
+    adds: Vec<OrEntry>
+    removes: Vec<Dot>
+}
+
+pub fn ORSet.new(replica: str) -> ORSet {
+    ORSet { version: 1, kind: "or_set", replica: replica.clone(), seq: 0, adds: Vec.new<OrEntry>(), removes: Vec.new<Dot>() }
+}
+
+pub fn ORSet.replica(s: ORSet) -> str { s.replica.clone() }
+
+fn copy_or_entries(entries: Vec<OrEntry>) -> Vec<OrEntry> {
+    let out = Vec.new<OrEntry>()
+    for e in entries {
+        out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    }
+    out
+}
+
+fn copy_dots(dots: Vec<Dot>) -> Vec<Dot> {
+    let out = Vec.new<Dot>()
+    for d in dots { out.push(dot(d.replica, d.seq)) }
+    out
+}
+
+/// Canonical adds: sorted by (replica, seq), one entry per dot. A dot
+/// seen with two values (only possible when replica ids collide or
+/// state was hand-crafted) keeps the smaller value, deterministically
+/// on every replica.
+fn normalize_or_entries(entries: Vec<OrEntry>) -> Vec<OrEntry> {
+    let sorted = copy_or_entries(entries)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        if x.value < y.value { return .Less }
+        if x.value > y.value { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<OrEntry>()
+    for e in sorted {
+        if out.len() > 0 && out[out.len() - 1].replica == e.replica && out[out.len() - 1].seq == e.seq {
+            continue
+        }
+        out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    }
+    out
+}
+
+fn normalize_dots(dots: Vec<Dot>) -> Vec<Dot> {
+    let sorted = copy_dots(dots)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<Dot>()
+    for d in sorted {
+        if out.len() > 0 && out[out.len() - 1].equals(d) { continue }
+        out.push(dot(d.replica, d.seq))
+    }
+    out
+}
+
+fn or_own_seq(adds: Vec<OrEntry>, replica: str) -> u64 {
+    let top: u64 = 0
+    for e in adds {
+        if e.replica == replica { top = max_u64(top, e.seq) }
+    }
+    top
+}
+
+pub fn ORSet.duplicate(s: ORSet) -> ORSet {
+    ORSet {
+        version: 1,
+        kind: "or_set",
+        replica: s.replica.clone(),
+        seq: s.seq,
+        adds: copy_or_entries(s.adds),
+        removes: copy_dots(s.removes),
+    }
+}
+
+pub fn ORSet.with_replica(s: ORSet, replica: str) -> ORSet {
+    let out = s.duplicate()
+    out.replica = replica.clone()
+    out.seq = or_own_seq(out.adds, replica)
+    out
+}
+
+/// Add a value and return the dot minted for this add. Adding a value
+/// that is already present still mints a fresh dot, which is what
+/// lets a re-add survive an earlier remove.
+pub fn ORSet.add(mut s: ORSet, value: str) -> Dot {
+    s.seq = saturating_add_u64(s.seq, 1)
+    let minted = dot(s.replica, s.seq)
+    let next = copy_or_entries(s.adds)
+    next.push(OrEntry { value: value.clone(), replica: s.replica.clone(), seq: s.seq })
+    s.adds = normalize_or_entries(next)
+    minted
+}
+
+fn dot_tombstoned(removes: Vec<Dot>, replica: str, seq: u64) -> bool {
+    for d in removes {
+        if d.replica == replica && d.seq == seq { return true }
+    }
+    false
+}
+
+pub fn ORSet.contains(s: ORSet, value: str) -> bool {
+    for e in s.adds {
+        if e.value == value && !dot_tombstoned(s.removes, e.replica, e.seq) {
+            return true
+        }
+    }
+    false
+}
+
+/// Tombstone every dot currently observed for value. Returns true
+/// when the value was present. A concurrent add elsewhere is not
+/// observed here, so it survives the merge.
+pub fn ORSet.remove(mut s: ORSet, value: str) -> bool {
+    let was_present = s.contains(value)
+    let next = copy_dots(s.removes)
+    for e in s.adds {
+        if e.value == value { next.push(dot(e.replica, e.seq)) }
+    }
+    s.removes = normalize_dots(next)
+    was_present
+}
+
+/// Present values, sorted, each once.
+pub fn ORSet.values(s: ORSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    for e in s.adds {
+        if !dot_tombstoned(s.removes, e.replica, e.seq) && !out.contains(e.value) {
+            out.push(e.value.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn ORSet.len(s: ORSet) -> u64 { s.values().len() }
+pub fn ORSet.is_empty(s: ORSet) -> bool { s.len() == 0 }
+pub fn ORSet.tombstone_count(s: ORSet) -> u64 { s.removes.len() }
+
+pub fn ORSet.merge(mut s: ORSet, other: ORSet) {
+    let adds = copy_or_entries(s.adds)
+    for e in other.adds {
+        adds.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    }
+    s.adds = normalize_or_entries(adds)
+    let removes = copy_dots(s.removes)
+    for d in other.removes { removes.push(dot(d.replica, d.seq)) }
+    s.removes = normalize_dots(removes)
+    // Never reuse a dot this replica already minted elsewhere.
+    s.seq = max_u64(s.seq, or_own_seq(s.adds, s.replica))
+}
+
+pub fn ORSet.merged(s: ORSet, other: ORSet) -> ORSet {
+    let out = s.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn ORSet.equals(s: ORSet, other: ORSet) -> bool {
+    let left_adds = normalize_or_entries(s.adds)
+    let right_adds = normalize_or_entries(other.adds)
+    if left_adds.len() != right_adds.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= left_adds.len() { break }
+        if left_adds[i].value != right_adds[i].value
+            || left_adds[i].replica != right_adds[i].replica
+            || left_adds[i].seq != right_adds[i].seq {
+            return false
+        }
+        i = i + 1
+    }
+    let left_removes = normalize_dots(s.removes)
+    let right_removes = normalize_dots(other.removes)
+    if left_removes.len() != right_removes.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= left_removes.len() { break }
+        if !left_removes[j].equals(right_removes[j]) { return false }
+        j = j + 1
+    }
+    true
+}
+
+pub fn ORSet.to_json(s: ORSet) -> str {
+    let out = s.duplicate()
+    out.adds = normalize_or_entries(out.adds)
+    out.removes = normalize_dots(out.removes)
+    std.json.encode(out)
+}
+
+pub fn ORSet.from_json(json: str) -> Result<ORSet, str> {
+    let parsed = try std.json.decode<ORSet>(json)
+    if parsed is .Err(_) { return .Err("invalid or_set JSON") }
+    let s = match parsed { .Ok(v) => v, .Err(_) => ORSet.new("invalid") }
+    if s.version != 1 || s.kind != "or_set" { return .Err("unsupported or_set version or kind") }
+    if s.replica.is_empty() { return .Err("or_set replica must not be empty") }
+    for e in s.adds {
+        if e.replica.is_empty() || e.seq == 0 { return .Err("or_set add dot must name a replica and a positive seq") }
+    }
+    for d in s.removes {
+        if d.replica.is_empty() || d.seq == 0 { return .Err("or_set remove dot must name a replica and a positive seq") }
+    }
+    s.adds = normalize_or_entries(s.adds)
+    s.removes = normalize_dots(s.removes)
+    s.seq = max_u64(s.seq, or_own_seq(s.adds, s.replica))
+    .Ok(s)
+}
+
+// ---------- RGA text sequence ----------
+
+/// One character in an RgaText, with the dot of the character it was
+/// inserted after (the root dot for the head). Deleted characters stay
+/// as tombstones so later inserts anchored on them keep their place.
+/// Wire type: it appears in the JSON form of RgaText.
+@derive(std.Json)
+pub struct RgaNode {
+    pub replica: str
+    pub seq: u64
+    pub parent_replica: str
+    pub parent_seq: u64
+    pub value: str
+    pub deleted: bool
+}
+
+/// Replicated growable array: a text sequence where each character is
+/// a node anchored after its predecessor. Concurrent inserts after the
+/// same parent order by descending (seq, replica); seq is a Lamport
+/// clock, so an insert made after seeing other text lands directly
+/// after its anchor, ahead of older siblings. Deletes are tombstones.
+@derive(std.Json)
+pub struct RgaText {
+    version: u64
+    kind: str
+    replica: str
+    seq: u64
+    nodes: Vec<RgaNode>
+}
+
+pub fn RgaText.new(replica: str) -> RgaText {
+    RgaText { version: 1, kind: "rga_text", replica: replica.clone(), seq: 0, nodes: Vec.new<RgaNode>() }
+}
+
+pub fn RgaText.replica(t: RgaText) -> str { t.replica.clone() }
+
+fn clone_rga_node(n: RgaNode) -> RgaNode {
+    RgaNode {
+        replica: n.replica.clone(),
+        seq: n.seq,
+        parent_replica: n.parent_replica.clone(),
+        parent_seq: n.parent_seq,
+        value: n.value.clone(),
+        deleted: n.deleted,
+    }
+}
+
+fn copy_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
+    let out = Vec.new<RgaNode>()
+    for n in nodes {
+        out.push(RgaNode {
+            replica: n.replica.clone(),
+            seq: n.seq,
+            parent_replica: n.parent_replica.clone(),
+            parent_seq: n.parent_seq,
+            value: n.value.clone(),
+            deleted: n.deleted,
+        })
+    }
+    out
+}
+
+/// Canonical nodes: sorted by (replica, seq), one node per dot. A dot
+/// seen twice keeps deleted = either side deleted, and the smaller
+/// (parent_replica, parent_seq, value) tuple, deterministically.
+fn normalize_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
+    let sorted = copy_rga_nodes(nodes)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        if x.parent_replica < y.parent_replica { return .Less }
+        if x.parent_replica > y.parent_replica { return .Greater }
+        if x.parent_seq < y.parent_seq { return .Less }
+        if x.parent_seq > y.parent_seq { return .Greater }
+        if x.value < y.value { return .Less }
+        if x.value > y.value { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<RgaNode>()
+    for n in sorted {
+        if out.len() > 0 && out[out.len() - 1].replica == n.replica && out[out.len() - 1].seq == n.seq {
+            if n.deleted && !out[out.len() - 1].deleted {
+                let kept = Vec.new<RgaNode>()
+                let i: u64 = 0
+                loop {
+                    if i + 1 >= out.len() { break }
+                    kept.push(clone_rga_node(out[i]))
+                    i = i + 1
+                }
+                let last = out[out.len() - 1]
+                kept.push(RgaNode {
+                    replica: last.replica.clone(),
+                    seq: last.seq,
+                    parent_replica: last.parent_replica.clone(),
+                    parent_seq: last.parent_seq,
+                    value: last.value.clone(),
+                    deleted: true,
+                })
+                out.clear()
+                for k in kept { out.push(clone_rga_node(k)) }
+            }
+            continue
+        }
+        out.push(RgaNode {
+            replica: n.replica.clone(),
+            seq: n.seq,
+            parent_replica: n.parent_replica.clone(),
+            parent_seq: n.parent_seq,
+            value: n.value.clone(),
+            deleted: n.deleted,
+        })
+    }
+    out
+}
+
+fn rga_max_seq(nodes: Vec<RgaNode>) -> u64 {
+    let top: u64 = 0
+    for n in nodes { top = max_u64(top, n.seq) }
+    top
+}
+
+pub fn RgaText.duplicate(t: RgaText) -> RgaText {
+    RgaText {
+        version: 1,
+        kind: "rga_text",
+        replica: t.replica.clone(),
+        seq: t.seq,
+        nodes: copy_rga_nodes(t.nodes),
+    }
+}
+
+pub fn RgaText.with_replica(t: RgaText, replica: str) -> RgaText {
+    let out = t.duplicate()
+    out.replica = replica.clone()
+    out.seq = max_u64(out.seq, rga_max_seq(out.nodes))
+    out
+}
+
+/// Children of one parent, in reading order: descending (seq,
+/// replica), so the newest insert sits closest to its anchor.
+fn rga_children(nodes: Vec<RgaNode>, parent: Dot) -> Vec<RgaNode> {
+    let out = Vec.new<RgaNode>()
+    for n in nodes {
+        if n.parent_replica == parent.replica && n.parent_seq == parent.seq {
+            out.push(clone_rga_node(n))
+        }
+    }
+    out.sort_by({ x, y =>
+        if x.seq > y.seq { return .Less }
+        if x.seq < y.seq { return .Greater }
+        if x.replica > y.replica { return .Less }
+        if x.replica < y.replica { return .Greater }
+        .Equal
+    })
+    out
+}
+
+fn rga_node_exists(nodes: Vec<RgaNode>, replica: str, seq: u64) -> bool {
+    for n in nodes {
+        if n.replica == replica && n.seq == seq { return true }
+    }
+    false
+}
+
+/// Every node in reading order, tombstones included. A node whose
+/// parent has not arrived yet reads at the head until the parent
+/// merges in; a parent cycle in hand-crafted state cannot loop the
+/// traversal, its nodes read after the reachable text.
+fn rga_ordered(t: RgaText) -> Vec<RgaNode> {
+    let nodes = normalize_rga_nodes(t.nodes)
+    let ordered = Vec.new<RgaNode>()
+    let visited = Vec.new<Dot>()
+    let stack = Vec.new<RgaNode>()
+    // Seed with head nodes: children of the root plus orphans.
+    let heads = Vec.new<RgaNode>()
+    for n in nodes {
+        let parent_is_root = n.parent_seq == 0 && n.parent_replica.is_empty()
+        if parent_is_root || !rga_node_exists(nodes, n.parent_replica, n.parent_seq) {
+            heads.push(clone_rga_node(n))
+        }
+    }
+    heads.sort_by({ x, y =>
+        if x.seq > y.seq { return .Less }
+        if x.seq < y.seq { return .Greater }
+        if x.replica > y.replica { return .Less }
+        if x.replica < y.replica { return .Greater }
+        .Equal
+    })
+    let h = heads.len()
+    loop {
+        if h == 0 { break }
+        h = h - 1
+        stack.push(clone_rga_node(heads[h]))
+    }
+    loop {
+        if stack.is_empty() {
+            // Sweep anything unreachable (parent cycles) in id order.
+            let rest = Vec.new<RgaNode>()
+            for n in nodes {
+                if !visited.contains(dot(n.replica, n.seq)) { rest.push(clone_rga_node(n)) }
+            }
+            if rest.is_empty() { break }
+            rest.sort_by({ x, y =>
+                if x.seq > y.seq { return .Less }
+                if x.seq < y.seq { return .Greater }
+                if x.replica > y.replica { return .Less }
+                if x.replica < y.replica { return .Greater }
+                .Equal
+            })
+            let r = rest.len()
+            loop {
+                if r == 0 { break }
+                r = r - 1
+                stack.push(clone_rga_node(rest[r]))
+            }
+            continue
+        }
+        let node = clone_rga_node(stack[stack.len() - 1])
+        stack.truncate(stack.len() - 1)
+        if visited.contains(dot(node.replica, node.seq)) { continue }
+        visited.push(dot(node.replica, node.seq))
+        ordered.push(clone_rga_node(node))
+        let children = rga_children(nodes, dot(node.replica, node.seq))
+        let c = children.len()
+        loop {
+            if c == 0 { break }
+            c = c - 1
+            stack.push(clone_rga_node(children[c]))
+        }
+    }
+    ordered
+}
+
+fn rga_visible(t: RgaText) -> Vec<RgaNode> {
+    let out = Vec.new<RgaNode>()
+    for n in rga_ordered(t) {
+        if !n.deleted { out.push(clone_rga_node(n)) }
+    }
+    out
+}
+
+/// The visible text.
+pub fn RgaText.text(t: RgaText) -> str {
+    let out = ""
+    for n in rga_visible(t) { out.push(n.value) }
+    out
+}
+
+/// Visible character count (Unicode scalar values, not bytes).
+pub fn RgaText.len(t: RgaText) -> u64 { rga_visible(t).len() }
+pub fn RgaText.is_empty(t: RgaText) -> bool { t.len() == 0 }
+pub fn RgaText.node_count(t: RgaText) -> u64 { normalize_rga_nodes(t.nodes).len() }
+
+pub fn RgaText.tombstone_count(t: RgaText) -> u64 {
+    let count: u64 = 0
+    for n in normalize_rga_nodes(t.nodes) {
+        if n.deleted { count = count + 1 }
+    }
+    count
+}
+
+/// Insert text so its first character lands at visible index (0 is
+/// the head, len() appends). Returns false, changing nothing, when
+/// index is past the end. Each character becomes one node.
+pub fn RgaText.insert(mut t: RgaText, index: u64, text: str) -> bool {
+    if t.replica.is_empty() { return false }
+    let visible = rga_visible(t)
+    if index > visible.len() { return false }
+    if text.is_empty() { return true }
+    let parent = if index == 0 { root_dot() } else { dot(visible[index - 1].replica, visible[index - 1].seq) }
+    t.seq = max_u64(t.seq, rga_max_seq(t.nodes))
+    let next = copy_rga_nodes(t.nodes)
+    for c in text.chars() {
+        let scalar: u32 = c
+        t.seq = saturating_add_u64(t.seq, 1)
+        next.push(RgaNode {
+            replica: t.replica.clone(),
+            seq: t.seq,
+            parent_replica: parent.replica.clone(),
+            parent_seq: parent.seq,
+            value: std.text.from_scalar(scalar),
+            deleted: false,
+        })
+        parent = dot(t.replica, t.seq)
+    }
+    t.nodes = normalize_rga_nodes(next)
+    true
+}
+
+pub fn RgaText.append(mut t: RgaText, text: str) -> bool {
+    t.insert(t.len(), text)
+}
+
+pub fn RgaText.prepend(mut t: RgaText, text: str) -> bool {
+    t.insert(0, text)
+}
+
+/// Tombstone the visible character at index. Returns false when index
+/// is past the end.
+pub fn RgaText.delete(mut t: RgaText, index: u64) -> bool {
+    t.delete_range(index, 1) == 1
+}
+
+/// Tombstone up to count visible characters starting at index;
+/// returns how many were deleted.
+pub fn RgaText.delete_range(mut t: RgaText, index: u64, count: u64) -> u64 {
+    let visible = rga_visible(t)
+    if index >= visible.len() || count == 0 { return 0 }
+    let targets = Vec.new<Dot>()
+    let i = index
+    loop {
+        if i >= visible.len() || i >= index + count { break }
+        targets.push(dot(visible[i].replica, visible[i].seq))
+        i = i + 1
+    }
+    let next = Vec.new<RgaNode>()
+    for n in t.nodes {
+        let gone = n.deleted || targets.contains(dot(n.replica, n.seq))
+        next.push(RgaNode {
+            replica: n.replica.clone(),
+            seq: n.seq,
+            parent_replica: n.parent_replica.clone(),
+            parent_seq: n.parent_seq,
+            value: n.value.clone(),
+            deleted: gone,
+        })
+    }
+    t.nodes = normalize_rga_nodes(next)
+    targets.len()
+}
+
+pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
+    let next = copy_rga_nodes(t.nodes)
+    for n in other.nodes {
+        next.push(RgaNode {
+            replica: n.replica.clone(),
+            seq: n.seq,
+            parent_replica: n.parent_replica.clone(),
+            parent_seq: n.parent_seq,
+            value: n.value.clone(),
+            deleted: n.deleted,
+        })
+    }
+    t.nodes = normalize_rga_nodes(next)
+    t.seq = max_u64(max_u64(t.seq, other.seq), rga_max_seq(t.nodes))
+}
+
+pub fn RgaText.merged(t: RgaText, other: RgaText) -> RgaText {
+    let out = t.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn RgaText.equals(t: RgaText, other: RgaText) -> bool {
+    let left = normalize_rga_nodes(t.nodes)
+    let right = normalize_rga_nodes(other.nodes)
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= left.len() { break }
+        if left[i].replica != right[i].replica
+            || left[i].seq != right[i].seq
+            || left[i].parent_replica != right[i].parent_replica
+            || left[i].parent_seq != right[i].parent_seq
+            || left[i].value != right[i].value
+            || left[i].deleted != right[i].deleted {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn RgaText.to_json(t: RgaText) -> str {
+    let out = t.duplicate()
+    out.nodes = normalize_rga_nodes(out.nodes)
+    std.json.encode(out)
+}
+
+fn single_scalar(s: str) -> bool {
+    let count: u64 = 0
+    for _c in s.chars() { count = count + 1 }
+    count == 1
+}
+
+pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
+    let parsed = try std.json.decode<RgaText>(json)
+    if parsed is .Err(_) { return .Err("invalid rga_text JSON") }
+    let t = match parsed { .Ok(v) => v, .Err(_) => RgaText.new("invalid") }
+    if t.version != 1 || t.kind != "rga_text" { return .Err("unsupported rga_text version or kind") }
+    if t.replica.is_empty() { return .Err("rga_text replica must not be empty") }
+    for n in t.nodes {
+        if n.replica.is_empty() || n.seq == 0 {
+            return .Err("rga_text node dot must name a replica and a positive seq")
+        }
+        if !single_scalar(n.value) {
+            return .Err("rga_text node value must be one character")
+        }
+        if (n.parent_seq == 0) != n.parent_replica.is_empty() {
+            return .Err("rga_text parent must be the root dot or a full dot")
+        }
+    }
+    t.nodes = normalize_rga_nodes(t.nodes)
+    t.seq = max_u64(t.seq, rga_max_seq(t.nodes))
+    .Ok(t)
+}

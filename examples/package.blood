@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_crdt; not part of the library.
+Package {
+    name: "bloodstack_crdt_example"
+    version: "0.1.0"
+    entry: "bloodstack_crdt.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_crdt", source: .Path { path: ".." }, caps: [] }
+    ]
+}

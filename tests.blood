@@ -1,0 +1,434 @@
+namespace bloodstack_crdt
+
+fn must_g(r: Result<GCounter, str>) -> GCounter {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("unreachable") }
+}
+
+fn must_pn(r: Result<PNCounter, str>) -> PNCounter {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("unreachable") }
+}
+
+fn must_lww(r: Result<LWWRegister, str>) -> LWWRegister {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("unreachable") }
+}
+
+fn must_or(r: Result<ORSet, str>) -> ORSet {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => ORSet.new("unreachable") }
+}
+
+fn must_rga(r: Result<RgaText, str>) -> RgaText {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("unreachable") }
+}
+
+// ---------- G-Counter ----------
+
+test "g-counter increments and value" {
+    let c = GCounter.new("a")
+    assert c.value() == 0
+    c.inc()
+    c.increment(4)
+    c.increment(0)
+    assert c.value() == 5
+    assert c.count_for("a") == 5
+    assert c.count_for("b") == 0
+    assert c.replica() == "a"
+}
+
+test "g-counter merge is commutative idempotent associative" {
+    let a = GCounter.new("a")
+    a.increment(3)
+    let b = GCounter.new("b")
+    b.increment(4)
+    let c = GCounter.new("c")
+    c.increment(10)
+    let ab = a.merged(b)
+    let ba = b.merged(a)
+    assert ab.value() == 7
+    assert ab.equals(ba)
+    assert ab.merged(ab).equals(ab)
+    assert ab.merged(b).equals(ab)
+    assert ab.merged(c).equals(a.merged(b.merged(c)))
+    assert ab.merged(c).value() == 17
+    // merged() leaves both inputs alone.
+    assert a.value() == 3
+    assert b.value() == 4
+}
+
+test "g-counter merge takes per-replica maximum not sum of states" {
+    let a = GCounter.new("a")
+    a.increment(5)
+    let snapshot = a.duplicate()
+    a.increment(2)
+    // Merging an older snapshot back in must not double count.
+    a.merge(snapshot)
+    assert a.value() == 7
+    snapshot.merge(a)
+    assert snapshot.value() == 7
+}
+
+test "g-counter json round trip and fork" {
+    let a = GCounter.new("phone")
+    a.increment(3)
+    let b = GCounter.new("laptop")
+    b.increment(4)
+    a.merge(b)
+    let back = must_g(GCounter.from_json(a.to_json()))
+    assert back.equals(a)
+    assert back.value() == 7
+    assert back.replica() == "phone"
+    let forked = back.with_replica("tablet")
+    forked.increment(1)
+    assert forked.value() == 8
+    assert back.value() == 7
+    assert forked.merged(back).value() == 8
+}
+
+test "g-counter json rejects bad state" {
+    assert GCounter.from_json("not json") is .Err(_)
+    assert GCounter.from_json("{\"version\":2,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"pn_counter\",\"replica\":\"a\",\"counts\":[]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"\",\"counts\":[]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"\",\"value\":1}]}") is .Err(_)
+    // Duplicate slots canonicalize to the maximum.
+    let dup = must_g(GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":2},{\"replica\":\"a\",\"value\":9},{\"replica\":\"b\",\"value\":0}]}"))
+    assert dup.value() == 9
+    assert dup.count_for("b") == 0
+}
+
+// ---------- PN-Counter ----------
+
+test "pn-counter goes up and down past zero" {
+    let c = PNCounter.new("a")
+    c.increment(10)
+    c.decrement(3)
+    c.dec()
+    c.inc()
+    assert c.value() == 7
+    assert c.positive_value() == 11
+    assert c.negative_value() == 4
+    c.decrement(20)
+    assert c.value() == -13
+}
+
+test "pn-counter merge is commutative idempotent associative" {
+    let a = PNCounter.new("a")
+    a.increment(10)
+    a.decrement(2)
+    let b = PNCounter.new("b")
+    b.decrement(5)
+    let c = PNCounter.new("c")
+    c.increment(1)
+    c.decrement(1)
+    let ab = a.merged(b)
+    assert ab.value() == 3
+    assert ab.equals(b.merged(a))
+    assert ab.merged(ab).equals(ab)
+    assert ab.merged(a).equals(ab)
+    assert ab.merged(c).equals(a.merged(b.merged(c)))
+    assert ab.merged(c).value() == 3
+}
+
+test "pn-counter json round trip" {
+    let a = PNCounter.new("a")
+    a.increment(2)
+    a.decrement(9)
+    let back = must_pn(PNCounter.from_json(a.to_json()))
+    assert back.equals(a)
+    assert back.value() == -7
+    assert PNCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"positive\":[],\"negative\":[]}") is .Err(_)
+    assert PNCounter.from_json("{}") is .Err(_)
+}
+
+// ---------- LWW-Register ----------
+
+test "lww-register set and stale writes" {
+    let r = LWWRegister.new("a")
+    assert !r.is_set()
+    assert r.value() == ""
+    assert r.set("first", 10)
+    assert r.is_set()
+    assert !r.set("older", 9)
+    assert r.value() == "first"
+    assert r.set("newer", 11)
+    assert r.value() == "newer"
+    assert r.timestamp() == 11
+    assert r.writer() == "a"
+}
+
+test "lww-register merge picks later timestamp both ways" {
+    let a = LWWRegister.with_value("a", "draft", 100)
+    let b = LWWRegister.with_value("b", "final", 120)
+    assert a.merged(b).value() == "final"
+    assert b.merged(a).value() == "final"
+    assert a.merged(b).equals(b.merged(a))
+    assert a.merged(b).merged(a).equals(a.merged(b))
+    let unset = LWWRegister.new("c")
+    assert unset.merged(a).value() == "draft"
+    assert a.merged(unset).value() == "draft"
+}
+
+test "lww-register ties break by writer then value" {
+    let a = LWWRegister.with_value("a", "red", 10)
+    let b = LWWRegister.with_value("b", "blue", 10)
+    assert a.merged(b).value() == "blue"
+    assert b.merged(a).value() == "blue"
+    // Same writer, same timestamp, different values: larger value wins
+    // on both sides, so merge still commutes.
+    let x = LWWRegister.with_value("a", "red", 10)
+    let y = LWWRegister.with_value("a", "blue", 10)
+    assert x.merged(y).value() == "red"
+    assert y.merged(x).value() == "red"
+    assert x.merged(y).equals(y.merged(x))
+}
+
+test "lww-register json round trip with escapes" {
+    let r = LWWRegister.with_value("phone", "halo \"dunia\"\nbaris dua", 42)
+    let back = must_lww(LWWRegister.from_json(r.to_json()))
+    assert back.equals(r)
+    assert back.value() == "halo \"dunia\"\nbaris dua"
+    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"a\",\"value\":\"x\",\"timestamp\":5,\"writer\":\"\"}") is .Err(_)
+    assert LWWRegister.from_json("[]") is .Err(_)
+}
+
+// ---------- OR-Set ----------
+
+test "or-set add contains remove re-add" {
+    let s = ORSet.new("a")
+    assert s.is_empty()
+    s.add("pear")
+    s.add("apple")
+    assert s.contains("apple")
+    assert std.text.join(s.values(), ",") == "apple,pear"
+    assert s.len() == 2
+    assert s.remove("apple")
+    assert !s.contains("apple")
+    assert !s.remove("apple")
+    assert std.text.join(s.values(), ",") == "pear"
+    s.add("apple")
+    assert s.contains("apple")
+    assert s.tombstone_count() == 1
+}
+
+test "or-set concurrent add survives remove" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    a.add("pear")
+    let b = a.with_replica("b")
+    assert a.remove("apple")
+    b.add("apple")
+    b.add("plum")
+    let ab = a.merged(b)
+    let ba = b.merged(a)
+    assert ab.contains("apple")
+    assert std.text.join(ab.values(), ",") == "apple,pear,plum"
+    assert ab.equals(ba)
+    assert ab.merged(ab).equals(ab)
+    assert ab.merged(b).equals(ab)
+}
+
+test "or-set remove of observed add wins after sync" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    let b = a.with_replica("b")
+    assert b.remove("apple")
+    let merged = a.merged(b)
+    assert !merged.contains("apple")
+    assert merged.is_empty()
+    // Removing a value never observed tombstones nothing.
+    let c = ORSet.new("c")
+    assert !c.remove("banana")
+    c.add("banana")
+    assert c.merged(ORSet.new("d")).contains("banana")
+}
+
+test "or-set merge is associative and dots stay unique" {
+    let a = ORSet.new("a")
+    a.add("one")
+    let b = ORSet.new("b")
+    b.add("two")
+    let c = ORSet.new("c")
+    c.add("three")
+    assert a.merged(b).merged(c).equals(a.merged(b.merged(c)))
+    assert std.text.join(a.merged(b).merged(c).values(), ",") == "one,three,two"
+    // A replica that merges its own later state must not re-mint a dot.
+    let later = a.duplicate()
+    later.add("four")
+    a.merge(later)
+    let minted = a.add("five")
+    assert minted.seq == 3
+    assert a.len() == 3
+}
+
+test "or-set json round trip" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    a.add("pear")
+    a.remove("pear")
+    let back = must_or(ORSet.from_json(a.to_json()))
+    assert back.equals(a)
+    assert std.text.join(back.values(), ",") == "apple"
+    // Decoded state keeps minting fresh dots.
+    back.add("plum")
+    assert back.len() == 2
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":0,\"adds\":[{\"value\":\"x\",\"replica\":\"a\",\"seq\":0}],\"removes\":[]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"\",\"seq\":0,\"adds\":[],\"removes\":[]}") is .Err(_)
+}
+
+// ---------- RGA text ----------
+
+test "rga append insert prepend delete" {
+    let t = RgaText.new("a")
+    assert t.is_empty()
+    assert t.append("cat")
+    assert t.text() == "cat"
+    assert t.insert(1, "o")
+    assert t.text() == "coat"
+    assert t.prepend("the ")
+    assert t.text() == "the coat"
+    assert t.len() == 8
+    assert t.delete(0)
+    assert t.text() == "he coat"
+    assert t.delete_range(2, 3) == 3
+    assert t.text() == "heat"
+    assert !t.insert(99, "x")
+    assert !t.delete(99)
+    assert t.delete_range(99, 2) == 0
+    assert t.text() == "heat"
+    assert t.tombstone_count() == 4
+}
+
+test "rga insert in middle lands at the index" {
+    let t = RgaText.new("a")
+    t.append("ac")
+    t.insert(1, "b")
+    assert t.text() == "abc"
+    t.insert(0, "z")
+    assert t.text() == "zabc"
+    t.insert(4, "!")
+    assert t.text() == "zabc!"
+}
+
+test "rga concurrent head inserts converge" {
+    let a = RgaText.new("a")
+    a.append("A")
+    let b = RgaText.new("b")
+    b.append("B")
+    // Same seq at the head: larger replica id reads first, both ways.
+    assert a.merged(b).text() == "BA"
+    assert b.merged(a).text() == "BA"
+    assert a.merged(b).equals(b.merged(a))
+    assert a.merged(b).merged(a).equals(a.merged(b))
+}
+
+test "rga concurrent inserts after same character converge" {
+    let a = RgaText.new("a")
+    a.append("cat")
+    let b = a.with_replica("b")
+    a.insert(1, "Y")
+    b.insert(1, "X")
+    assert a.merged(b).text() == "cXYat"
+    assert b.merged(a).text() == "cXYat"
+    assert a.merged(b).equals(b.merged(a))
+    // Inputs are untouched by merged().
+    assert a.text() == "cYat"
+    assert b.text() == "cXat"
+}
+
+test "rga concurrent appends converge and keep both" {
+    let a = RgaText.new("a")
+    a.append("hi")
+    let b = a.with_replica("b")
+    a.append(" A")
+    b.append(" B")
+    let ab = a.merged(b)
+    let ba = b.merged(a)
+    assert ab.equals(ba)
+    assert ab.text() == ba.text()
+    assert ab.len() == 6
+    assert ab.text().contains(" A")
+    assert ab.text().contains(" B")
+}
+
+test "rga delete merges with insert anchored on deleted char" {
+    let a = RgaText.new("a")
+    a.append("hi")
+    let b = a.with_replica("b")
+    assert b.delete(0)
+    a.insert(1, "!")
+    assert a.merged(b).text() == "!i"
+    assert b.merged(a).text() == "!i"
+    assert a.merged(b).tombstone_count() == 1
+}
+
+test "rga merge is associative across three replicas" {
+    let a = RgaText.new("a")
+    a.append("one")
+    let b = RgaText.new("b")
+    b.append("two")
+    let c = RgaText.new("c")
+    c.append("six")
+    let left = a.merged(b).merged(c)
+    let right = a.merged(b.merged(c))
+    assert left.equals(right)
+    assert left.text() == right.text()
+    assert left.len() == 9
+    assert left.merged(left).equals(left)
+}
+
+test "rga json round trip with unicode" {
+    let t = RgaText.new("phone")
+    t.append("halo é😀")
+    t.delete(0)
+    let back = must_rga(RgaText.from_json(t.to_json()))
+    assert back.equals(t)
+    assert back.text() == "alo é😀"
+    assert back.len() == 6
+    // Editing continues after decode without dot collisions.
+    back.append("!")
+    assert back.text() == "alo é😀!"
+    assert back.merged(t).text() == "alo é😀!"
+}
+
+test "rga json rejects bad state and survives crafted parents" {
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":1,\"nodes\":[{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"ab\",\"deleted\":false}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[{\"replica\":\"a\",\"seq\":0,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":9,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[]}") is .Err(_)
+    // A node whose parent has not arrived reads at the head, then
+    // settles under its parent once that state merges in.
+    let orphan = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"b\",\"seq\":2,\"nodes\":[{\"replica\":\"a\",\"seq\":2,\"parent_replica\":\"a\",\"parent_seq\":1,\"value\":\"i\",\"deleted\":false}]}"))
+    assert orphan.text() == "i"
+    let parent = RgaText.new("a")
+    parent.append("h")
+    assert orphan.merged(parent).text() == "hi"
+    // A parent cycle cannot loop the traversal.
+    let cycle = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":2,\"nodes\":[{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"a\",\"parent_seq\":2,\"value\":\"x\",\"deleted\":false},{\"replica\":\"a\",\"seq\":2,\"parent_replica\":\"a\",\"parent_seq\":1,\"value\":\"y\",\"deleted\":false}]}"))
+    assert cycle.len() == 2
+}
+
+// ---------- whole-package convergence ----------
+
+test "three replicas converge under every merge order" {
+    let a = GCounter.new("a")
+    a.increment(1)
+    let b = GCounter.new("b")
+    b.increment(2)
+    let c = GCounter.new("c")
+    c.increment(4)
+    let orders = [
+        a.merged(b).merged(c),
+        a.merged(c).merged(b),
+        b.merged(a).merged(c),
+        b.merged(c).merged(a),
+        c.merged(a).merged(b),
+        c.merged(b).merged(a),
+    ]
+    for state in orders {
+        assert state.value() == 7
+        assert state.equals(orders[0])
+    }
+}
