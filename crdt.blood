@@ -11,6 +11,15 @@ namespace bloodstack_crdt
 // Replica ids must be unique per concurrent writer and stable for the
 // lifetime of a replica. Two live writers sharing one replica id can
 // mint colliding dots and lose updates, exactly as in every CRDT.
+//
+// Hardening (audit P1-1..P1-3, P2-1/P2-2): replica ids are validated
+// (1..=128 bytes, no control characters), identity sequences are
+// checked -- never saturated or reused -- ingress JSON and values are
+// size-bounded, LWW writes can be drift-bounded, and tombstone GC is
+// gated on a caller-asserted causal-stability frontier (see Frontier).
+// Mutations that can fail have try_* forms returning Result; the
+// legacy forms fail closed (no-op / root dot / false) instead of
+// minting a colliding dot or poisoning state.
 
 /// A dot identifies one event minted by one replica: (replica, seq).
 /// The root dot ("", 0) is the sentinel parent of a text sequence.
@@ -44,6 +53,31 @@ fn max_u64(a: u64, b: u64) -> u64 {
 
 fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Ingress / identity bounds. Generous for documents, small enough
+/// that one crafted state cannot exhaust memory on decode.
+pub fn max_replica_len() -> u64 { 128 }
+pub fn max_value_len() -> u64 { 65536 }
+pub fn max_entries() -> u64 { 100000 }
+pub fn max_json_len() -> u64 { 16777216 }
+
+/// A replica id usable for minting dots: non-empty, bounded, and free
+/// of control characters. The empty id is reserved for the root dot.
+pub fn is_valid_replica_id(id: str) -> bool {
+    if id.is_empty() || id.len() > max_replica_len() { return false }
+    for c in id.chars() {
+        let scalar: u32 = c
+        if scalar < 32 || scalar == 127 { return false }
+    }
+    true
+}
+
+fn valid_value(v: str) -> bool { v.len() <= max_value_len() }
+fn json_too_large(json: str) -> bool { json.len() > max_json_len() }
+
+fn dot_key(replica: str, seq: u64) -> str {
+    "${replica.len()}:${replica}:${seq}"
 }
 
 /// One replica's contribution to a counter. Wire type: it appears in
@@ -82,18 +116,8 @@ fn normalize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
         if e.value == 0 { continue }
         if out.len() > 0 && out[out.len() - 1].replica == e.replica {
             // Sorted ascending by value within a replica, so the last
-            // entry for a replica is the largest; replace in place by
-            // rebuilding the tail.
-            let kept = Vec.new<CountEntry>()
-            let i: u64 = 0
-            loop {
-                if i + 1 >= out.len() { break }
-                kept.push(CountEntry { replica: out[i].replica.clone(), value: out[i].value })
-                i = i + 1
-            }
-            kept.push(CountEntry { replica: e.replica.clone(), value: e.value })
-            out.clear()
-            for k in kept { out.push(clone_count_entry(k)) }
+            // entry for a replica is the largest; replace it in place.
+            out[out.len() - 1].value = e.value
         } else {
             out.push(CountEntry { replica: e.replica.clone(), value: e.value })
         }
@@ -131,6 +155,17 @@ fn bump_count(entries: Vec<CountEntry>, replica: str, by: u64) -> Vec<CountEntry
     normalize_counts(next)
 }
 
+/// Checked bump: Err (state untouched by caller) on invalid replica
+/// or when the slot would overflow u64 -- never saturate silently.
+fn try_bump_count(entries: Vec<CountEntry>, replica: str, by: u64) -> Result<Vec<CountEntry>, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    let current = counts_for(entries, replica)
+    if by > std.u64.MAX - current { return .Err("counter slot overflow; rotate replica incarnation") }
+    let next = copy_counts(entries)
+    next.push(CountEntry { replica: replica.clone(), value: current + by })
+    .Ok(normalize_counts(next))
+}
+
 fn counts_equal(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
     let left = normalize_counts(a)
     let right = normalize_counts(b)
@@ -147,10 +182,202 @@ fn counts_equal(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
 }
 
 fn counts_valid(entries: Vec<CountEntry>) -> bool {
+    if entries.len() > max_entries() { return false }
     for e in entries {
-        if e.replica.is_empty() { return false }
+        if !is_valid_replica_id(e.replica) { return false }
     }
     true
+}
+
+// ---------- causal frontier + compacted tombstone ranges ----------
+
+/// A causal-stability frontier: per replica, the highest seq that
+/// *every* active member is known to have observed (acked). It is an
+/// assertion by the caller / membership layer -- this package cannot
+/// prove other replicas acked -- and it is the gate for tombstone GC:
+/// only tombstones dominated by the frontier may be compacted.
+/// Frontier.minimum over all members' ack frontiers is the safe
+/// frontier; an empty ack list yields an empty frontier (fail closed).
+@derive(std.Json)
+pub struct Frontier {
+    entries: Vec<CountEntry>
+}
+
+pub fn Frontier.new() -> Frontier { Frontier { entries: Vec.new<CountEntry>() } }
+
+/// Record that `replica` has been observed/acked through `seq`.
+/// Returns false for an invalid replica id.
+pub fn Frontier.observe(mut f: Frontier, replica: str, seq: u64) -> bool {
+    if !is_valid_replica_id(replica) { return false }
+    if seq == 0 { return true }
+    let next = copy_counts(f.entries)
+    next.push(CountEntry { replica: replica.clone(), value: seq })
+    f.entries = normalize_counts(next)
+    true
+}
+
+pub fn Frontier.get(f: Frontier, replica: str) -> u64 {
+    counts_for(f.entries, replica)
+}
+
+/// True when every member has acked (replica, seq) or beyond. The
+/// root dot (seq 0) is trivially dominated.
+pub fn Frontier.dominates(f: Frontier, replica: str, seq: u64) -> bool {
+    seq == 0 || f.get(replica) >= seq
+}
+
+pub fn Frontier.merge(mut f: Frontier, other: Frontier) {
+    f.entries = merge_counts(f.entries, other.entries)
+}
+
+pub fn Frontier.merged(f: Frontier, other: Frontier) -> Frontier {
+    let out = Frontier { entries: copy_counts(f.entries) }
+    out.merge(other)
+    out
+}
+
+pub fn Frontier.equals(f: Frontier, other: Frontier) -> bool {
+    counts_equal(f.entries, other.entries)
+}
+
+pub fn Frontier.is_empty(f: Frontier) -> bool {
+    normalize_counts(f.entries).is_empty()
+}
+
+/// Per-replica minimum across ack frontiers: the frontier every
+/// listed member has reached. Empty input -> empty frontier, so GC
+/// with no acks is a no-op. A replica missing from any ack drops out.
+pub fn Frontier.minimum(frontiers: Vec<Frontier>) -> Frontier {
+    if frontiers.is_empty() { return Frontier.new() }
+    let acc = normalize_counts(frontiers[0].entries)
+    let i: u64 = 1
+    loop {
+        if i >= frontiers.len() { break }
+        let next = Vec.new<CountEntry>()
+        for e in acc {
+            let other = counts_for(frontiers[i].entries, e.replica)
+            let low = if e.value < other { e.value } else { other }
+            if low > 0 {
+                next.push(CountEntry { replica: e.replica.clone(), value: low })
+            }
+        }
+        acc = normalize_counts(next)
+        i = i + 1
+    }
+    Frontier { entries: acc }
+}
+
+pub fn Frontier.to_json(f: Frontier) -> str {
+    std.json.encode(Frontier { entries: normalize_counts(f.entries) })
+}
+
+pub fn Frontier.from_json(json: str) -> Result<Frontier, str> {
+    if json_too_large(json) { return .Err("frontier JSON too large") }
+    let parsed = try std.json.decode<Frontier>(json)
+    if parsed is .Err(_) { return .Err("invalid frontier JSON") }
+    let f = match parsed { .Ok(v) => v, .Err(_) => Frontier.new() }
+    if !counts_valid(f.entries) { return .Err("frontier entry replica invalid or too many entries") }
+    .Ok(Frontier { entries: normalize_counts(f.entries) })
+}
+
+/// A coalesced range of compacted (garbage-collected) tombstone dots
+/// for one replica, inclusive. Retained after GC so a stale pre-GC
+/// state merging back in cannot resurrect the deleted value/node:
+/// adds/nodes covered by a range are pruned on merge and decode.
+/// Wire type: it appears in the JSON form of ORSet/MVRegister/RgaText
+/// only when non-empty, so pre-GC v1 JSON still decodes.
+@derive(std.Json)
+pub struct DotRange {
+    pub replica: str
+    pub lo: u64
+    pub hi: u64
+}
+
+fn copy_ranges(ranges: Vec<DotRange>) -> Vec<DotRange> {
+    let out = Vec.new<DotRange>()
+    for r in ranges {
+        out.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+    }
+    out
+}
+
+/// Canonical ranges: sorted by (replica, lo), overlapping or adjacent
+/// ranges coalesced. Adjacent coalescing is set-preserving: every
+/// seq in a merged range was a compacted tombstone.
+fn normalize_ranges(ranges: Vec<DotRange>) -> Vec<DotRange> {
+    let sorted = copy_ranges(ranges)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.lo < y.lo { return .Less }
+        if x.lo > y.lo { return .Greater }
+        if x.hi < y.hi { return .Less }
+        if x.hi > y.hi { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<DotRange>()
+    for r in sorted {
+        if r.lo == 0 || r.hi < r.lo { continue }
+        if out.len() > 0 && out[out.len() - 1].replica == r.replica {
+            let last_hi = out[out.len() - 1].hi
+            if r.lo <= last_hi || (last_hi < std.u64.MAX && r.lo == last_hi + 1) {
+                if r.hi > last_hi { out[out.len() - 1].hi = r.hi }
+                continue
+            }
+        }
+        out.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+    }
+    out
+}
+
+fn ranges_cover(ranges: Vec<DotRange>, replica: str, seq: u64) -> bool {
+    for r in ranges {
+        if r.replica == replica && seq >= r.lo && seq <= r.hi { return true }
+    }
+    false
+}
+
+fn ranges_valid(ranges: Vec<DotRange>) -> bool {
+    if ranges.len() > max_entries() { return false }
+    for r in ranges {
+        if !is_valid_replica_id(r.replica) || r.lo == 0 || r.hi < r.lo {
+            return false
+        }
+    }
+    true
+}
+
+fn ranges_max_for(ranges: Vec<DotRange>, replica: str) -> u64 {
+    let top: u64 = 0
+    for r in ranges {
+        if r.replica == replica { top = max_u64(top, r.hi) }
+    }
+    top
+}
+
+fn ranges_equal(a: Vec<DotRange>, b: Vec<DotRange>) -> bool {
+    let left = normalize_ranges(a)
+    let right = normalize_ranges(b)
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= left.len() { break }
+        if left[i].replica != right[i].replica
+            || left[i].lo != right[i].lo
+            || left[i].hi != right[i].hi {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn merge_ranges(a: Vec<DotRange>, b: Vec<DotRange>) -> Vec<DotRange> {
+    let both = copy_ranges(a)
+    for r in b {
+        both.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
+    }
+    normalize_ranges(both)
 }
 
 // ---------- G-Counter ----------
@@ -184,9 +411,33 @@ pub fn GCounter.with_replica(c: GCounter, replica: str) -> GCounter {
     out
 }
 
+pub fn GCounter.try_new(replica: str) -> Result<GCounter, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(GCounter.new(replica))
+}
+
+pub fn GCounter.try_with_replica(c: GCounter, replica: str) -> Result<GCounter, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(c.with_replica(replica))
+}
+
+/// Checked increment: Err on invalid replica or slot overflow,
+/// leaving the counter unchanged.
+pub fn GCounter.try_increment(mut c: GCounter, by: u64) -> Result<u64, str> {
+    if by == 0 {
+        if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
+        return .Ok(c.value())
+    }
+    let next = try_bump_count(c.counts, c.replica, by)
+    if next is .Err(e) { return .Err(e.clone()) }
+    c.counts = match next { .Ok(v) => v, .Err(_) => c.counts }
+    .Ok(c.value())
+}
+
+/// Legacy increment: fails closed (no-op) on invalid replica or
+/// overflow instead of saturating the slot silently.
 pub fn GCounter.increment(mut c: GCounter, by: u64) {
-    if by == 0 || c.replica.is_empty() { return }
-    c.counts = bump_count(c.counts, c.replica, by)
+    let _ = c.try_increment(by)
 }
 
 pub fn GCounter.inc(mut c: GCounter) { c.increment(1) }
@@ -220,13 +471,30 @@ pub fn GCounter.to_json(c: GCounter) -> str {
     std.json.encode(out)
 }
 
+/// Err instead of emitting JSON that from_json would reject.
+pub fn GCounter.try_to_json(c: GCounter) -> Result<str, str> {
+    if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
+    .Ok(c.to_json())
+}
+
+/// Canonical replicated-state JSON: local replica blanked, so two
+/// converged replicas produce identical bytes. Comparison only --
+/// not decodable wire state (replica is empty by design).
+pub fn GCounter.canonical_json(c: GCounter) -> str {
+    let out = c.duplicate()
+    out.replica = ""
+    out.counts = normalize_counts(out.counts)
+    std.json.encode(out)
+}
+
 pub fn GCounter.from_json(json: str) -> Result<GCounter, str> {
+    if json_too_large(json) { return .Err("g_counter JSON too large") }
     let parsed = try std.json.decode<GCounter>(json)
     if parsed is .Err(_) { return .Err("invalid g_counter JSON") }
     let c = match parsed { .Ok(v) => v, .Err(_) => GCounter.new("invalid") }
     if c.version != 1 || c.kind != "g_counter" { return .Err("unsupported g_counter version or kind") }
-    if c.replica.is_empty() { return .Err("g_counter replica must not be empty") }
-    if !counts_valid(c.counts) { return .Err("g_counter entry replica must not be empty") }
+    if !is_valid_replica_id(c.replica) { return .Err("g_counter replica invalid") }
+    if !counts_valid(c.counts) { return .Err("g_counter entry replica invalid or too many entries") }
     c.counts = normalize_counts(c.counts)
     .Ok(c)
 }
@@ -274,14 +542,45 @@ pub fn PNCounter.with_replica(c: PNCounter, replica: str) -> PNCounter {
     out
 }
 
+pub fn PNCounter.try_new(replica: str) -> Result<PNCounter, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(PNCounter.new(replica))
+}
+
+pub fn PNCounter.try_with_replica(c: PNCounter, replica: str) -> Result<PNCounter, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(c.with_replica(replica))
+}
+
+pub fn PNCounter.try_increment(mut c: PNCounter, by: u64) -> Result<i64, str> {
+    if by == 0 {
+        if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
+        return .Ok(c.value())
+    }
+    let next = try_bump_count(c.positive, c.replica, by)
+    if next is .Err(e) { return .Err(e.clone()) }
+    c.positive = match next { .Ok(v) => v, .Err(_) => c.positive }
+    .Ok(c.value())
+}
+
+pub fn PNCounter.try_decrement(mut c: PNCounter, by: u64) -> Result<i64, str> {
+    if by == 0 {
+        if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
+        return .Ok(c.value())
+    }
+    let next = try_bump_count(c.negative, c.replica, by)
+    if next is .Err(e) { return .Err(e.clone()) }
+    c.negative = match next { .Ok(v) => v, .Err(_) => c.negative }
+    .Ok(c.value())
+}
+
+/// Legacy forms fail closed (no-op) on invalid replica or overflow.
 pub fn PNCounter.increment(mut c: PNCounter, by: u64) {
-    if by == 0 || c.replica.is_empty() { return }
-    c.positive = bump_count(c.positive, c.replica, by)
+    let _ = c.try_increment(by)
 }
 
 pub fn PNCounter.decrement(mut c: PNCounter, by: u64) {
-    if by == 0 || c.replica.is_empty() { return }
-    c.negative = bump_count(c.negative, c.replica, by)
+    let _ = c.try_decrement(by)
 }
 
 pub fn PNCounter.inc(mut c: PNCounter) { c.increment(1) }
@@ -327,14 +626,30 @@ pub fn PNCounter.to_json(c: PNCounter) -> str {
     std.json.encode(out)
 }
 
+pub fn PNCounter.try_to_json(c: PNCounter) -> Result<str, str> {
+    if !is_valid_replica_id(c.replica) { return .Err("invalid replica id") }
+    .Ok(c.to_json())
+}
+
+/// Canonical replicated-state JSON (local replica blanked); see
+/// GCounter.canonical_json.
+pub fn PNCounter.canonical_json(c: PNCounter) -> str {
+    let out = c.duplicate()
+    out.replica = ""
+    out.positive = normalize_counts(out.positive)
+    out.negative = normalize_counts(out.negative)
+    std.json.encode(out)
+}
+
 pub fn PNCounter.from_json(json: str) -> Result<PNCounter, str> {
+    if json_too_large(json) { return .Err("pn_counter JSON too large") }
     let parsed = try std.json.decode<PNCounter>(json)
     if parsed is .Err(_) { return .Err("invalid pn_counter JSON") }
     let c = match parsed { .Ok(v) => v, .Err(_) => PNCounter.new("invalid") }
     if c.version != 1 || c.kind != "pn_counter" { return .Err("unsupported pn_counter version or kind") }
-    if c.replica.is_empty() { return .Err("pn_counter replica must not be empty") }
+    if !is_valid_replica_id(c.replica) { return .Err("pn_counter replica invalid") }
     if !counts_valid(c.positive) || !counts_valid(c.negative) {
-        return .Err("pn_counter entry replica must not be empty")
+        return .Err("pn_counter entry replica invalid or too many entries")
     }
     c.positive = normalize_counts(c.positive)
     c.negative = normalize_counts(c.negative)
@@ -348,6 +663,16 @@ pub fn PNCounter.from_json(json: str) -> Result<PNCounter, str> {
 /// (timestamp, writer, value) tuple, so ties resolve the same way on
 /// every replica. Supply timestamps from a monotonic source (a logical
 /// clock, or wall time in a fixed unit) per writer.
+///
+/// Poisoning guard: timestamp u64::MAX, an invalid writer, and an
+/// oversized value are always rejected (set/merge/from_json). The
+/// legacy set/merge cannot know "now", so a merely far-future (but
+/// not MAX) timestamp from an untrusted peer can still win there;
+/// use set_bounded / merge_bounded / from_json_bounded with a local
+/// clock reading and a maximum drift for untrusted input -- that is
+/// the HLC-style guard, and rejected writes never enter state, so a
+/// later legitimate write can still win. Concurrent writes are
+/// still discarded by design; use MVRegister when they must not be.
 @derive(std.Json)
 pub struct LWWRegister {
     version: u64
@@ -401,8 +726,30 @@ fn lww_wins(r: LWWRegister, value: str, timestamp: u64, writer: str) -> bool {
 /// Write locally. Returns true when the write was applied; a write
 /// that loses to the stored one (older timestamp, or a lost tie)
 /// changes nothing and returns false.
+pub fn LWWRegister.try_new(replica: str) -> Result<LWWRegister, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(LWWRegister.new(replica))
+}
+
+pub fn LWWRegister.try_with_replica(r: LWWRegister, replica: str) -> Result<LWWRegister, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(r.with_replica(replica))
+}
+
+fn lww_admissible(value: str, timestamp: u64, writer: str) -> bool {
+    is_valid_replica_id(writer) && valid_value(value) && timestamp != std.u64.MAX
+}
+
+/// True when `timestamp` is within `max_drift` ahead of the local
+/// clock reading `now` (same unit as timestamps) and not u64::MAX.
+pub fn lww_timestamp_within_drift(timestamp: u64, now: u64, max_drift: u64) -> bool {
+    if timestamp == std.u64.MAX { return false }
+    if timestamp <= now { return true }
+    timestamp - now <= max_drift
+}
+
 pub fn LWWRegister.set(mut r: LWWRegister, value: str, timestamp: u64) -> bool {
-    if r.replica.is_empty() { return false }
+    if !lww_admissible(value, timestamp, r.replica) { return false }
     if r.is_set() && !lww_wins(r, value, timestamp, r.replica) { return false }
     if !r.is_set() && timestamp == 0 && value.is_empty() {
         // Still record the writer so is_set and merge stay meaningful.
@@ -419,11 +766,31 @@ pub fn LWWRegister.set(mut r: LWWRegister, value: str, timestamp: u64) -> bool {
 
 pub fn LWWRegister.merge(mut r: LWWRegister, other: LWWRegister) {
     if !other.is_set() { return }
+    if !lww_admissible(other.value, other.timestamp, other.writer) { return }
     if !r.is_set() || lww_wins(r, other.value, other.timestamp, other.writer) {
         r.value = other.value.clone()
         r.timestamp = other.timestamp
         r.writer = other.writer.clone()
     }
+}
+
+/// Drift-bounded local write: rejects timestamps more than
+/// max_drift ahead of `now`, leaving state unchanged.
+pub fn LWWRegister.set_bounded(mut r: LWWRegister, value: str, timestamp: u64, now: u64, max_drift: u64) -> bool {
+    if !lww_timestamp_within_drift(timestamp, now, max_drift) { return false }
+    r.set(value, timestamp)
+}
+
+/// Drift-bounded merge for untrusted peers. Returns false (state
+/// unchanged) when the incoming write is inadmissible or beyond the
+/// drift bound; true when it was admissible and considered, whether
+/// or not it won. An unset incoming register is admissible.
+pub fn LWWRegister.merge_bounded(mut r: LWWRegister, other: LWWRegister, now: u64, max_drift: u64) -> bool {
+    if !other.is_set() { return true }
+    if !lww_admissible(other.value, other.timestamp, other.writer) { return false }
+    if !lww_timestamp_within_drift(other.timestamp, now, max_drift) { return false }
+    r.merge(other)
+    true
 }
 
 pub fn LWWRegister.merged(r: LWWRegister, other: LWWRegister) -> LWWRegister {
@@ -440,14 +807,43 @@ pub fn LWWRegister.to_json(r: LWWRegister) -> str {
     std.json.encode(r.duplicate())
 }
 
+pub fn LWWRegister.try_to_json(r: LWWRegister) -> Result<str, str> {
+    if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
+    .Ok(r.to_json())
+}
+
+/// Canonical replicated-state JSON (local replica blanked); see
+/// GCounter.canonical_json.
+pub fn LWWRegister.canonical_json(r: LWWRegister) -> str {
+    let out = r.duplicate()
+    out.replica = ""
+    std.json.encode(out)
+}
+
 pub fn LWWRegister.from_json(json: str) -> Result<LWWRegister, str> {
+    if json_too_large(json) { return .Err("lww_register JSON too large") }
     let parsed = try std.json.decode<LWWRegister>(json)
     if parsed is .Err(_) { return .Err("invalid lww_register JSON") }
     let r = match parsed { .Ok(v) => v, .Err(_) => LWWRegister.new("invalid") }
     if r.version != 1 || r.kind != "lww_register" { return .Err("unsupported lww_register version or kind") }
-    if r.replica.is_empty() { return .Err("lww_register replica must not be empty") }
+    if !is_valid_replica_id(r.replica) { return .Err("lww_register replica invalid") }
     if r.writer.is_empty() && (r.timestamp != 0 || !r.value.is_empty()) {
         return .Err("lww_register write without a writer")
+    }
+    if r.is_set() && !lww_admissible(r.value, r.timestamp, r.writer) {
+        return .Err("lww_register write inadmissible (writer/value/timestamp)")
+    }
+    .Ok(r)
+}
+
+/// from_json plus the drift bound: a far-future timestamp is an Err,
+/// so it can never enter state through the wire either.
+pub fn LWWRegister.from_json_bounded(json: str, now: u64, max_drift: u64) -> Result<LWWRegister, str> {
+    let parsed = LWWRegister.from_json(json)
+    if parsed is .Err(e) { return .Err(e.clone()) }
+    let r = match parsed { .Ok(v) => v, .Err(_) => LWWRegister.new("invalid") }
+    if r.is_set() && !lww_timestamp_within_drift(r.timestamp, now, max_drift) {
+        return .Err("lww_register timestamp beyond drift bound")
     }
     .Ok(r)
 }
@@ -476,10 +872,17 @@ pub struct ORSet {
     seq: u64
     adds: Vec<OrEntry>
     removes: Vec<Dot>
+    @std.Json(omit_empty)
+    gc_ranges: Vec<DotRange>
 }
 
 pub fn ORSet.new(replica: str) -> ORSet {
-    ORSet { version: 1, kind: "or_set", replica: replica.clone(), seq: 0, adds: Vec.new<OrEntry>(), removes: Vec.new<Dot>() }
+    ORSet { version: 1, kind: "or_set", replica: replica.clone(), seq: 0, adds: Vec.new<OrEntry>(), removes: Vec.new<Dot>(), gc_ranges: Vec.new<DotRange>() }
+}
+
+pub fn ORSet.try_new(replica: str) -> Result<ORSet, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(ORSet.new(replica))
 }
 
 pub fn ORSet.replica(s: ORSet) -> str { s.replica.clone() }
@@ -548,6 +951,48 @@ fn or_own_seq(adds: Vec<OrEntry>, replica: str) -> u64 {
     top
 }
 
+/// Highest seq ever minted by `replica` visible in this state,
+/// counting adds, removes, and compacted GC ranges. Forking or
+/// merging must use this -- counting adds alone re-mints dots that a
+/// remove-only (or already-GC'd) state has tombstoned.
+fn or_own_seq_all(adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>, replica: str) -> u64 {
+    let top = or_own_seq(adds, replica)
+    for d in removes {
+        if d.replica == replica { top = max_u64(top, d.seq) }
+    }
+    max_u64(top, ranges_max_for(ranges, replica))
+}
+
+fn prune_or_entries(entries: Vec<OrEntry>, ranges: Vec<DotRange>) -> Vec<OrEntry> {
+    let out = Vec.new<OrEntry>()
+    for e in entries {
+        if !ranges_cover(ranges, e.replica, e.seq) {
+            out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+        }
+    }
+    normalize_or_entries(out)
+}
+
+fn prune_dots(dots: Vec<Dot>, ranges: Vec<DotRange>) -> Vec<Dot> {
+    let out = Vec.new<Dot>()
+    for d in dots {
+        if !ranges_cover(ranges, d.replica, d.seq) {
+            out.push(dot(d.replica, d.seq))
+        }
+    }
+    normalize_dots(out)
+}
+
+/// Observed-max frontier of an OR-shaped state (adds+removes+ranges).
+/// This is what this replica has seen, not proof peers acked it.
+fn or_frontier(adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>) -> Frontier {
+    let f = Frontier.new()
+    for e in adds { let _ = f.observe(e.replica, e.seq) }
+    for d in removes { let _ = f.observe(d.replica, d.seq) }
+    for r in ranges { let _ = f.observe(r.replica, r.hi) }
+    f
+}
+
 pub fn ORSet.duplicate(s: ORSet) -> ORSet {
     ORSet {
         version: 1,
@@ -556,38 +1001,68 @@ pub fn ORSet.duplicate(s: ORSet) -> ORSet {
         seq: s.seq,
         adds: copy_or_entries(s.adds),
         removes: copy_dots(s.removes),
+        gc_ranges: copy_ranges(s.gc_ranges),
     }
 }
 
+/// Fork into a fresh writer. The new writer's seq starts above every
+/// dot it has ever minted in this state -- adds, removes, and GC
+/// ranges -- and forking to the *same* replica also preserves the
+/// stored seq, so no dot is ever re-minted. An invalid replica id
+/// yields an inert set whose adds fail closed; try_with_replica
+/// reports it as an Err instead.
 pub fn ORSet.with_replica(s: ORSet, replica: str) -> ORSet {
     let out = s.duplicate()
+    let derived = or_own_seq_all(out.adds, out.removes, out.gc_ranges, replica)
+    out.seq = if replica == s.replica { max_u64(s.seq, derived) } else { derived }
     out.replica = replica.clone()
-    out.seq = or_own_seq(out.adds, replica)
     out
 }
 
-/// Add a value and return the dot minted for this add. Adding a value
-/// that is already present still mints a fresh dot, which is what
-/// lets a re-add survive an earlier remove.
-pub fn ORSet.add(mut s: ORSet, value: str) -> Dot {
-    s.seq = saturating_add_u64(s.seq, 1)
+pub fn ORSet.try_with_replica(s: ORSet, replica: str) -> Result<ORSet, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(s.with_replica(replica))
+}
+
+/// Checked add. Err -- state unchanged -- on an invalid replica id,
+/// an oversized value, a full state, or an exhausted seq (u64::MAX:
+/// rotate to a fresh replica incarnation instead of reusing a dot).
+pub fn ORSet.try_add(mut s: ORSet, value: str) -> Result<Dot, str> {
+    if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
+    if !valid_value(value) { return .Err("value too large") }
+    if s.adds.len() >= max_entries() { return .Err("or_set state full") }
+    // Heal seq from everything visible before minting.
+    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
+    if s.seq == std.u64.MAX { return .Err("or_set seq exhausted; rotate replica incarnation") }
+    s.seq = s.seq + 1
     let minted = dot(s.replica, s.seq)
     let next = copy_or_entries(s.adds)
     next.push(OrEntry { value: value.clone(), replica: s.replica.clone(), seq: s.seq })
     s.adds = normalize_or_entries(next)
-    minted
+    .Ok(minted)
 }
 
-fn dot_tombstoned(removes: Vec<Dot>, replica: str, seq: u64) -> bool {
-    for d in removes {
-        if d.replica == replica && d.seq == seq { return true }
-    }
-    false
+/// Add a value and return the dot minted for this add. Adding a value
+/// that is already present still mints a fresh dot, which is what
+/// lets a re-add survive an earlier remove. On failure (see try_add)
+/// returns the root dot and changes nothing -- never a reused dot.
+pub fn ORSet.add(mut s: ORSet, value: str) -> Dot {
+    let result = s.try_add(value)
+    match result { .Ok(d) => d, .Err(_) => root_dot() }
+}
+
+fn tombstone_set(removes: Vec<Dot>) -> std.Set<str> {
+    let set = std.Set.new<str>()
+    for d in removes { let _ = set.insert(dot_key(d.replica, d.seq)) }
+    set
 }
 
 pub fn ORSet.contains(s: ORSet, value: str) -> bool {
+    let dead = tombstone_set(s.removes)
     for e in s.adds {
-        if e.value == value && !dot_tombstoned(s.removes, e.replica, e.seq) {
+        if e.value == value
+            && !dead.contains(dot_key(e.replica, e.seq))
+            && !ranges_cover(s.gc_ranges, e.replica, e.seq) {
             return true
         }
     }
@@ -609,9 +1084,13 @@ pub fn ORSet.remove(mut s: ORSet, value: str) -> bool {
 
 /// Present values, sorted, each once.
 pub fn ORSet.values(s: ORSet) -> Vec<str> {
+    let dead = tombstone_set(s.removes)
+    let seen = std.Set.new<str>()
     let out = Vec.new<str>()
     for e in s.adds {
-        if !dot_tombstoned(s.removes, e.replica, e.seq) && !out.contains(e.value) {
+        if !dead.contains(dot_key(e.replica, e.seq))
+            && !ranges_cover(s.gc_ranges, e.replica, e.seq)
+            && seen.insert(e.value.clone()) {
             out.push(e.value.clone())
         }
     }
@@ -622,18 +1101,59 @@ pub fn ORSet.values(s: ORSet) -> Vec<str> {
 pub fn ORSet.len(s: ORSet) -> u64 { s.values().len() }
 pub fn ORSet.is_empty(s: ORSet) -> bool { s.len() == 0 }
 pub fn ORSet.tombstone_count(s: ORSet) -> u64 { s.removes.len() }
+pub fn ORSet.gc_range_count(s: ORSet) -> u64 { normalize_ranges(s.gc_ranges).len() }
+
+/// Observed-max frontier of this state; see Frontier.
+pub fn ORSet.frontier(s: ORSet) -> Frontier {
+    or_frontier(s.adds, s.removes, s.gc_ranges)
+}
+
+/// Compact tombstones dominated by a causal-stability `frontier`
+/// (every active member acked through it). Compacted dots move into
+/// gc_ranges, so a stale pre-GC state merging back in cannot
+/// resurrect the value. Tombstones the frontier does not dominate
+/// are kept untouched. Returns how many tombstones were compacted.
+/// A frontier that over-claims acks is a caller bug: GC then prunes
+/// adds some member has not seen removed, exactly as in every CRDT.
+pub fn ORSet.gc(mut s: ORSet, frontier: Frontier) -> u64 {
+    let ranges = copy_ranges(s.gc_ranges)
+    let compacted: u64 = 0
+    for d in normalize_dots(s.removes) {
+        if frontier.dominates(d.replica, d.seq)
+            && !ranges_cover(s.gc_ranges, d.replica, d.seq) {
+            ranges.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
+            compacted = compacted + 1
+        }
+    }
+    if compacted == 0 { return 0 }
+    s.gc_ranges = normalize_ranges(ranges)
+    s.adds = prune_or_entries(s.adds, s.gc_ranges)
+    s.removes = prune_dots(s.removes, s.gc_ranges)
+    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
+    compacted
+}
+
+/// GC gated on every member's ack frontier: compacts only below
+/// Frontier.minimum(acks). No acks -> no GC (fail closed).
+pub fn ORSet.gc_acknowledged(mut s: ORSet, acks: Vec<Frontier>) -> u64 {
+    if acks.is_empty() { return 0 }
+    s.gc(Frontier.minimum(acks))
+}
 
 pub fn ORSet.merge(mut s: ORSet, other: ORSet) {
+    s.gc_ranges = merge_ranges(s.gc_ranges, other.gc_ranges)
     let adds = copy_or_entries(s.adds)
     for e in other.adds {
         adds.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
     }
-    s.adds = normalize_or_entries(adds)
+    // Adds covered by a compacted-tombstone range stay deleted even
+    // when a stale pre-GC state reintroduces them.
+    s.adds = prune_or_entries(adds, s.gc_ranges)
     let removes = copy_dots(s.removes)
     for d in other.removes { removes.push(dot(d.replica, d.seq)) }
-    s.removes = normalize_dots(removes)
+    s.removes = prune_dots(removes, s.gc_ranges)
     // Never reuse a dot this replica already minted elsewhere.
-    s.seq = max_u64(s.seq, or_own_seq(s.adds, s.replica))
+    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
 }
 
 pub fn ORSet.merged(s: ORSet, other: ORSet) -> ORSet {
@@ -665,32 +1185,298 @@ pub fn ORSet.equals(s: ORSet, other: ORSet) -> bool {
         if !left_removes[j].equals(right_removes[j]) { return false }
         j = j + 1
     }
-    true
+    ranges_equal(s.gc_ranges, other.gc_ranges)
 }
 
 pub fn ORSet.to_json(s: ORSet) -> str {
     let out = s.duplicate()
-    out.adds = normalize_or_entries(out.adds)
-    out.removes = normalize_dots(out.removes)
+    out.adds = prune_or_entries(out.adds, out.gc_ranges)
+    out.removes = prune_dots(out.removes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    std.json.encode(out)
+}
+
+pub fn ORSet.try_to_json(s: ORSet) -> Result<str, str> {
+    if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
+    .Ok(s.to_json())
+}
+
+/// Canonical replicated-state JSON: local replica blanked and seq
+/// reduced to the replicated maximum, so converged replicas emit
+/// identical bytes. Comparison only, not decodable wire state.
+pub fn ORSet.canonical_json(s: ORSet) -> str {
+    let out = s.duplicate()
+    out.replica = ""
+    out.adds = prune_or_entries(out.adds, out.gc_ranges)
+    out.removes = prune_dots(out.removes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    let top: u64 = 0
+    for e in out.adds { top = max_u64(top, e.seq) }
+    for d in out.removes { top = max_u64(top, d.seq) }
+    for r in out.gc_ranges { top = max_u64(top, r.hi) }
+    out.seq = top
     std.json.encode(out)
 }
 
 pub fn ORSet.from_json(json: str) -> Result<ORSet, str> {
+    if json_too_large(json) { return .Err("or_set JSON too large") }
     let parsed = try std.json.decode<ORSet>(json)
     if parsed is .Err(_) { return .Err("invalid or_set JSON") }
     let s = match parsed { .Ok(v) => v, .Err(_) => ORSet.new("invalid") }
     if s.version != 1 || s.kind != "or_set" { return .Err("unsupported or_set version or kind") }
-    if s.replica.is_empty() { return .Err("or_set replica must not be empty") }
+    if !is_valid_replica_id(s.replica) { return .Err("or_set replica invalid") }
+    if s.adds.len() > max_entries() || s.removes.len() > max_entries() {
+        return .Err("or_set state too large")
+    }
+    if !ranges_valid(s.gc_ranges) { return .Err("or_set gc range invalid") }
     for e in s.adds {
-        if e.replica.is_empty() || e.seq == 0 { return .Err("or_set add dot must name a replica and a positive seq") }
+        if !is_valid_replica_id(e.replica) || e.seq == 0 || !valid_value(e.value) {
+            return .Err("or_set add dot/value invalid")
+        }
     }
     for d in s.removes {
-        if d.replica.is_empty() || d.seq == 0 { return .Err("or_set remove dot must name a replica and a positive seq") }
+        if !is_valid_replica_id(d.replica) || d.seq == 0 {
+            return .Err("or_set remove dot invalid")
+        }
     }
-    s.adds = normalize_or_entries(s.adds)
-    s.removes = normalize_dots(s.removes)
-    s.seq = max_u64(s.seq, or_own_seq(s.adds, s.replica))
+    s.gc_ranges = normalize_ranges(s.gc_ranges)
+    s.adds = prune_or_entries(s.adds, s.gc_ranges)
+    s.removes = prune_dots(s.removes, s.gc_ranges)
+    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
     .Ok(s)
+}
+
+
+// ---------- MV-Register ----------
+
+/// Multi-value register: like LWWRegister, but concurrent writes are
+/// all retained instead of one silently discarding the other. A set
+/// tombstones exactly the writes it observed (observed-remove, the
+/// OR-Set mechanism), so a sequential set resolves to one value while
+/// concurrent sets both survive until a later set -- made after
+/// seeing both -- resolves them. values() is sorted; more than one
+/// value means "concurrent writes need application resolution".
+@derive(std.Json)
+pub struct MVRegister {
+    version: u64
+    kind: str
+    replica: str
+    seq: u64
+    entries: Vec<OrEntry>
+    removes: Vec<Dot>
+    @std.Json(omit_empty)
+    gc_ranges: Vec<DotRange>
+}
+
+pub fn MVRegister.new(replica: str) -> MVRegister {
+    MVRegister { version: 1, kind: "mv_register", replica: replica.clone(), seq: 0, entries: Vec.new<OrEntry>(), removes: Vec.new<Dot>(), gc_ranges: Vec.new<DotRange>() }
+}
+
+pub fn MVRegister.try_new(replica: str) -> Result<MVRegister, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(MVRegister.new(replica))
+}
+
+pub fn MVRegister.replica(r: MVRegister) -> str { r.replica.clone() }
+
+pub fn MVRegister.duplicate(r: MVRegister) -> MVRegister {
+    MVRegister {
+        version: 1,
+        kind: "mv_register",
+        replica: r.replica.clone(),
+        seq: r.seq,
+        entries: copy_or_entries(r.entries),
+        removes: copy_dots(r.removes),
+        gc_ranges: copy_ranges(r.gc_ranges),
+    }
+}
+
+pub fn MVRegister.with_replica(r: MVRegister, replica: str) -> MVRegister {
+    let out = r.duplicate()
+    let derived = or_own_seq_all(out.entries, out.removes, out.gc_ranges, replica)
+    out.seq = if replica == r.replica { max_u64(r.seq, derived) } else { derived }
+    out.replica = replica.clone()
+    out
+}
+
+pub fn MVRegister.try_with_replica(r: MVRegister, replica: str) -> Result<MVRegister, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(r.with_replica(replica))
+}
+
+/// Checked set: tombstones every observed write, then mints a fresh
+/// dot for the new value. Err -- state unchanged -- on invalid
+/// replica, oversized value, full state, or exhausted seq.
+pub fn MVRegister.try_set(mut r: MVRegister, value: str) -> Result<Dot, str> {
+    if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
+    if !valid_value(value) { return .Err("value too large") }
+    if r.entries.len() >= max_entries() { return .Err("mv_register state full") }
+    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+    if r.seq == std.u64.MAX { return .Err("mv_register seq exhausted; rotate replica incarnation") }
+    let removes = copy_dots(r.removes)
+    for e in r.entries { removes.push(dot(e.replica, e.seq)) }
+    r.removes = prune_dots(removes, r.gc_ranges)
+    r.seq = r.seq + 1
+    let minted = dot(r.replica, r.seq)
+    let next = copy_or_entries(r.entries)
+    next.push(OrEntry { value: value.clone(), replica: r.replica.clone(), seq: r.seq })
+    r.entries = prune_or_entries(next, r.gc_ranges)
+    .Ok(minted)
+}
+
+/// Legacy set: root dot and no change on failure (see try_set).
+pub fn MVRegister.set(mut r: MVRegister, value: str) -> Dot {
+    let result = r.try_set(value)
+    match result { .Ok(d) => d, .Err(_) => root_dot() }
+}
+
+/// Present values, sorted, each once. Empty = unset; one = resolved;
+/// more = concurrent writes awaiting resolution.
+pub fn MVRegister.values(r: MVRegister) -> Vec<str> {
+    let dead = tombstone_set(r.removes)
+    let seen = std.Set.new<str>()
+    let out = Vec.new<str>()
+    for e in r.entries {
+        if !dead.contains(dot_key(e.replica, e.seq))
+            && !ranges_cover(r.gc_ranges, e.replica, e.seq)
+            && seen.insert(e.value.clone()) {
+            out.push(e.value.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn MVRegister.is_set(r: MVRegister) -> bool { !r.values().is_empty() }
+pub fn MVRegister.tombstone_count(r: MVRegister) -> u64 { r.removes.len() }
+pub fn MVRegister.gc_range_count(r: MVRegister) -> u64 { normalize_ranges(r.gc_ranges).len() }
+
+pub fn MVRegister.frontier(r: MVRegister) -> Frontier {
+    or_frontier(r.entries, r.removes, r.gc_ranges)
+}
+
+/// Frontier-gated tombstone compaction; see ORSet.gc.
+pub fn MVRegister.gc(mut r: MVRegister, frontier: Frontier) -> u64 {
+    let ranges = copy_ranges(r.gc_ranges)
+    let compacted: u64 = 0
+    for d in normalize_dots(r.removes) {
+        if frontier.dominates(d.replica, d.seq)
+            && !ranges_cover(r.gc_ranges, d.replica, d.seq) {
+            ranges.push(DotRange { replica: d.replica.clone(), lo: d.seq, hi: d.seq })
+            compacted = compacted + 1
+        }
+    }
+    if compacted == 0 { return 0 }
+    r.gc_ranges = normalize_ranges(ranges)
+    r.entries = prune_or_entries(r.entries, r.gc_ranges)
+    r.removes = prune_dots(r.removes, r.gc_ranges)
+    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+    compacted
+}
+
+pub fn MVRegister.gc_acknowledged(mut r: MVRegister, acks: Vec<Frontier>) -> u64 {
+    if acks.is_empty() { return 0 }
+    r.gc(Frontier.minimum(acks))
+}
+
+pub fn MVRegister.merge(mut r: MVRegister, other: MVRegister) {
+    r.gc_ranges = merge_ranges(r.gc_ranges, other.gc_ranges)
+    let entries = copy_or_entries(r.entries)
+    for e in other.entries {
+        entries.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+    }
+    r.entries = prune_or_entries(entries, r.gc_ranges)
+    let removes = copy_dots(r.removes)
+    for d in other.removes { removes.push(dot(d.replica, d.seq)) }
+    r.removes = prune_dots(removes, r.gc_ranges)
+    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+}
+
+pub fn MVRegister.merged(r: MVRegister, other: MVRegister) -> MVRegister {
+    let out = r.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn MVRegister.equals(r: MVRegister, other: MVRegister) -> bool {
+    let left = prune_or_entries(r.entries, r.gc_ranges)
+    let right = prune_or_entries(other.entries, other.gc_ranges)
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= left.len() { break }
+        if left[i].value != right[i].value
+            || left[i].replica != right[i].replica
+            || left[i].seq != right[i].seq {
+            return false
+        }
+        i = i + 1
+    }
+    let left_removes = prune_dots(r.removes, r.gc_ranges)
+    let right_removes = prune_dots(other.removes, other.gc_ranges)
+    if left_removes.len() != right_removes.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= left_removes.len() { break }
+        if !left_removes[j].equals(right_removes[j]) { return false }
+        j = j + 1
+    }
+    ranges_equal(r.gc_ranges, other.gc_ranges)
+}
+
+pub fn MVRegister.to_json(r: MVRegister) -> str {
+    let out = r.duplicate()
+    out.entries = prune_or_entries(out.entries, out.gc_ranges)
+    out.removes = prune_dots(out.removes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    std.json.encode(out)
+}
+
+pub fn MVRegister.try_to_json(r: MVRegister) -> Result<str, str> {
+    if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
+    .Ok(r.to_json())
+}
+
+pub fn MVRegister.canonical_json(r: MVRegister) -> str {
+    let out = r.duplicate()
+    out.replica = ""
+    out.entries = prune_or_entries(out.entries, out.gc_ranges)
+    out.removes = prune_dots(out.removes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    let top: u64 = 0
+    for e in out.entries { top = max_u64(top, e.seq) }
+    for d in out.removes { top = max_u64(top, d.seq) }
+    for range in out.gc_ranges { top = max_u64(top, range.hi) }
+    out.seq = top
+    std.json.encode(out)
+}
+
+pub fn MVRegister.from_json(json: str) -> Result<MVRegister, str> {
+    if json_too_large(json) { return .Err("mv_register JSON too large") }
+    let parsed = try std.json.decode<MVRegister>(json)
+    if parsed is .Err(_) { return .Err("invalid mv_register JSON") }
+    let r = match parsed { .Ok(v) => v, .Err(_) => MVRegister.new("invalid") }
+    if r.version != 1 || r.kind != "mv_register" { return .Err("unsupported mv_register version or kind") }
+    if !is_valid_replica_id(r.replica) { return .Err("mv_register replica invalid") }
+    if r.entries.len() > max_entries() || r.removes.len() > max_entries() {
+        return .Err("mv_register state too large")
+    }
+    if !ranges_valid(r.gc_ranges) { return .Err("mv_register gc range invalid") }
+    for e in r.entries {
+        if !is_valid_replica_id(e.replica) || e.seq == 0 || !valid_value(e.value) {
+            return .Err("mv_register entry dot/value invalid")
+        }
+    }
+    for d in r.removes {
+        if !is_valid_replica_id(d.replica) || d.seq == 0 {
+            return .Err("mv_register remove dot invalid")
+        }
+    }
+    r.gc_ranges = normalize_ranges(r.gc_ranges)
+    r.entries = prune_or_entries(r.entries, r.gc_ranges)
+    r.removes = prune_dots(r.removes, r.gc_ranges)
+    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+    .Ok(r)
 }
 
 // ---------- RGA text sequence ----------
@@ -721,10 +1507,17 @@ pub struct RgaText {
     replica: str
     seq: u64
     nodes: Vec<RgaNode>
+    @std.Json(omit_empty)
+    gc_ranges: Vec<DotRange>
 }
 
 pub fn RgaText.new(replica: str) -> RgaText {
-    RgaText { version: 1, kind: "rga_text", replica: replica.clone(), seq: 0, nodes: Vec.new<RgaNode>() }
+    RgaText { version: 1, kind: "rga_text", replica: replica.clone(), seq: 0, nodes: Vec.new<RgaNode>(), gc_ranges: Vec.new<DotRange>() }
+}
+
+pub fn RgaText.try_new(replica: str) -> Result<RgaText, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(RgaText.new(replica))
 }
 
 pub fn RgaText.replica(t: RgaText) -> str { t.replica.clone() }
@@ -776,26 +1569,7 @@ fn normalize_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
     let out = Vec.new<RgaNode>()
     for n in sorted {
         if out.len() > 0 && out[out.len() - 1].replica == n.replica && out[out.len() - 1].seq == n.seq {
-            if n.deleted && !out[out.len() - 1].deleted {
-                let kept = Vec.new<RgaNode>()
-                let i: u64 = 0
-                loop {
-                    if i + 1 >= out.len() { break }
-                    kept.push(clone_rga_node(out[i]))
-                    i = i + 1
-                }
-                let last = out[out.len() - 1]
-                kept.push(RgaNode {
-                    replica: last.replica.clone(),
-                    seq: last.seq,
-                    parent_replica: last.parent_replica.clone(),
-                    parent_seq: last.parent_seq,
-                    value: last.value.clone(),
-                    deleted: true,
-                })
-                out.clear()
-                for k in kept { out.push(clone_rga_node(k)) }
-            }
+            if n.deleted { out[out.len() - 1].deleted = true }
             continue
         }
         out.push(RgaNode {
@@ -810,9 +1584,31 @@ fn normalize_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
     out
 }
 
+/// Highest Lamport seq visible, counting parent dots too: an orphan
+/// whose parent has not arrived still reserves the parent's dot, and
+/// minting it locally would collide with the real parent later.
 fn rga_max_seq(nodes: Vec<RgaNode>) -> u64 {
     let top: u64 = 0
-    for n in nodes { top = max_u64(top, n.seq) }
+    for n in nodes {
+        top = max_u64(top, n.seq)
+        top = max_u64(top, n.parent_seq)
+    }
+    top
+}
+
+fn prune_rga_nodes(nodes: Vec<RgaNode>, ranges: Vec<DotRange>) -> Vec<RgaNode> {
+    let out = Vec.new<RgaNode>()
+    for n in nodes {
+        if !ranges_cover(ranges, n.replica, n.seq) {
+            out.push(clone_rga_node(n))
+        }
+    }
+    normalize_rga_nodes(out)
+}
+
+fn rga_seq_floor(t: RgaText) -> u64 {
+    let top = max_u64(t.seq, rga_max_seq(t.nodes))
+    for r in t.gc_ranges { top = max_u64(top, r.hi) }
     top
 }
 
@@ -823,66 +1619,64 @@ pub fn RgaText.duplicate(t: RgaText) -> RgaText {
         replica: t.replica.clone(),
         seq: t.seq,
         nodes: copy_rga_nodes(t.nodes),
+        gc_ranges: copy_ranges(t.gc_ranges),
     }
 }
 
 pub fn RgaText.with_replica(t: RgaText, replica: str) -> RgaText {
     let out = t.duplicate()
     out.replica = replica.clone()
-    out.seq = max_u64(out.seq, rga_max_seq(out.nodes))
+    out.seq = rga_seq_floor(out)
     out
+}
+
+pub fn RgaText.try_with_replica(t: RgaText, replica: str) -> Result<RgaText, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(t.with_replica(replica))
 }
 
 /// Children of one parent, in reading order: descending (seq,
 /// replica), so the newest insert sits closest to its anchor.
-fn rga_children(nodes: Vec<RgaNode>, parent: Dot) -> Vec<RgaNode> {
-    let out = Vec.new<RgaNode>()
-    for n in nodes {
-        if n.parent_replica == parent.replica && n.parent_seq == parent.seq {
-            out.push(clone_rga_node(n))
-        }
-    }
-    out.sort_by({ x, y =>
+fn rga_sort_reading(mut nodes: Vec<RgaNode>) {
+    nodes.sort_by({ x, y =>
         if x.seq > y.seq { return .Less }
         if x.seq < y.seq { return .Greater }
         if x.replica > y.replica { return .Less }
         if x.replica < y.replica { return .Greater }
         .Equal
     })
-    out
-}
-
-fn rga_node_exists(nodes: Vec<RgaNode>, replica: str, seq: u64) -> bool {
-    for n in nodes {
-        if n.replica == replica && n.seq == seq { return true }
-    }
-    false
 }
 
 /// Every node in reading order, tombstones included. A node whose
 /// parent has not arrived yet reads at the head until the parent
 /// merges in; a parent cycle in hand-crafted state cannot loop the
-/// traversal, its nodes read after the reachable text.
+/// traversal, its nodes read after the reachable text. Indexed with
+/// a children map + visited set, so traversal is O(n log deg), not
+/// the O(n^2) rescan this replaced.
 fn rga_ordered(t: RgaText) -> Vec<RgaNode> {
-    let nodes = normalize_rga_nodes(t.nodes)
-    let ordered = Vec.new<RgaNode>()
-    let visited = Vec.new<Dot>()
-    let stack = Vec.new<RgaNode>()
-    // Seed with head nodes: children of the root plus orphans.
+    let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    let exists = std.Set.new<str>()
+    for n in nodes { let _ = exists.insert(dot_key(n.replica, n.seq)) }
+    let children = std.Map.new<str, Vec<RgaNode>>()
     let heads = Vec.new<RgaNode>()
     for n in nodes {
         let parent_is_root = n.parent_seq == 0 && n.parent_replica.is_empty()
-        if parent_is_root || !rga_node_exists(nodes, n.parent_replica, n.parent_seq) {
+        if parent_is_root || !exists.contains(dot_key(n.parent_replica, n.parent_seq)) {
             heads.push(clone_rga_node(n))
+        } else {
+            let key = dot_key(n.parent_replica, n.parent_seq)
+            let siblings = match children.lookup(key.clone()) {
+                .Some(v) => copy_rga_nodes(v),
+                .None => Vec.new<RgaNode>(),
+            }
+            siblings.push(clone_rga_node(n))
+            children.insert(key, siblings)
         }
     }
-    heads.sort_by({ x, y =>
-        if x.seq > y.seq { return .Less }
-        if x.seq < y.seq { return .Greater }
-        if x.replica > y.replica { return .Less }
-        if x.replica < y.replica { return .Greater }
-        .Equal
-    })
+    rga_sort_reading(mut heads)
+    let ordered = Vec.new<RgaNode>()
+    let visited = std.Set.new<str>()
+    let stack = Vec.new<RgaNode>()
     let h = heads.len()
     loop {
         if h == 0 { break }
@@ -894,16 +1688,12 @@ fn rga_ordered(t: RgaText) -> Vec<RgaNode> {
             // Sweep anything unreachable (parent cycles) in id order.
             let rest = Vec.new<RgaNode>()
             for n in nodes {
-                if !visited.contains(dot(n.replica, n.seq)) { rest.push(clone_rga_node(n)) }
+                if !visited.contains(dot_key(n.replica, n.seq)) {
+                    rest.push(clone_rga_node(n))
+                }
             }
             if rest.is_empty() { break }
-            rest.sort_by({ x, y =>
-                if x.seq > y.seq { return .Less }
-                if x.seq < y.seq { return .Greater }
-                if x.replica > y.replica { return .Less }
-                if x.replica < y.replica { return .Greater }
-                .Equal
-            })
+            rga_sort_reading(mut rest)
             let r = rest.len()
             loop {
                 if r == 0 { break }
@@ -914,15 +1704,18 @@ fn rga_ordered(t: RgaText) -> Vec<RgaNode> {
         }
         let node = clone_rga_node(stack[stack.len() - 1])
         stack.truncate(stack.len() - 1)
-        if visited.contains(dot(node.replica, node.seq)) { continue }
-        visited.push(dot(node.replica, node.seq))
+        if !visited.insert(dot_key(node.replica, node.seq)) { continue }
         ordered.push(clone_rga_node(node))
-        let children = rga_children(nodes, dot(node.replica, node.seq))
-        let c = children.len()
+        let kids = match children.lookup(dot_key(node.replica, node.seq)) {
+            .Some(v) => copy_rga_nodes(v),
+            .None => Vec.new<RgaNode>(),
+        }
+        rga_sort_reading(mut kids)
+        let c = kids.len()
         loop {
             if c == 0 { break }
             c = c - 1
-            stack.push(clone_rga_node(children[c]))
+            stack.push(clone_rga_node(kids[c]))
         }
     }
     ordered
@@ -946,30 +1739,99 @@ pub fn RgaText.text(t: RgaText) -> str {
 /// Visible character count (Unicode scalar values, not bytes).
 pub fn RgaText.len(t: RgaText) -> u64 { rga_visible(t).len() }
 pub fn RgaText.is_empty(t: RgaText) -> bool { t.len() == 0 }
-pub fn RgaText.node_count(t: RgaText) -> u64 { normalize_rga_nodes(t.nodes).len() }
+pub fn RgaText.node_count(t: RgaText) -> u64 { prune_rga_nodes(t.nodes, t.gc_ranges).len() }
 
 pub fn RgaText.tombstone_count(t: RgaText) -> u64 {
     let count: u64 = 0
-    for n in normalize_rga_nodes(t.nodes) {
+    for n in prune_rga_nodes(t.nodes, t.gc_ranges) {
         if n.deleted { count = count + 1 }
     }
     count
 }
 
-/// Insert text so its first character lands at visible index (0 is
-/// the head, len() appends). Returns false, changing nothing, when
-/// index is past the end. Each character becomes one node.
-pub fn RgaText.insert(mut t: RgaText, index: u64, text: str) -> bool {
-    if t.replica.is_empty() { return false }
+pub fn RgaText.gc_range_count(t: RgaText) -> u64 {
+    normalize_ranges(t.gc_ranges).len()
+}
+
+/// Observed-max frontier of this state; see Frontier. Note RGA seq
+/// is a Lamport clock, so per-replica seqs have gaps: the frontier
+/// asserts ack through that seq, it is not a contiguous count.
+pub fn RgaText.frontier(t: RgaText) -> Frontier {
+    let f = Frontier.new()
+    for n in t.nodes { let _ = f.observe(n.replica, n.seq) }
+    for r in t.gc_ranges { let _ = f.observe(r.replica, r.hi) }
+    f
+}
+
+/// Compact deleted *leaf* nodes dominated by a causal-stability
+/// frontier, iterating so a deleted suffix chain collapses in one
+/// call. A deleted node with children is kept: children anchor on
+/// it. Compacted dots move into gc_ranges, so a stale pre-GC state
+/// (even pre-delete) merging back in cannot resurrect the character.
+/// Returns how many nodes were compacted. Frontier over-claiming
+/// acks is a caller bug, as with ORSet.gc; a concurrent insert
+/// anchored on a compacted node that arrives later reads at the
+/// head (orphan rule), which a true ack frontier rules out.
+pub fn RgaText.gc(mut t: RgaText, frontier: Frontier) -> u64 {
+    let compacted: u64 = 0
+    loop {
+        let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+        let parents = std.Set.new<str>()
+        for n in nodes {
+            if n.parent_seq != 0 {
+                let _ = parents.insert(dot_key(n.parent_replica, n.parent_seq))
+            }
+        }
+        let ranges = copy_ranges(t.gc_ranges)
+        let round: u64 = 0
+        for n in nodes {
+            if n.deleted
+                && !parents.contains(dot_key(n.replica, n.seq))
+                && frontier.dominates(n.replica, n.seq) {
+                ranges.push(DotRange { replica: n.replica.clone(), lo: n.seq, hi: n.seq })
+                round = round + 1
+            }
+        }
+        if round == 0 { break }
+        compacted = compacted + round
+        t.gc_ranges = normalize_ranges(ranges)
+        t.nodes = prune_rga_nodes(nodes, t.gc_ranges)
+    }
+    if compacted > 0 { t.seq = rga_seq_floor(t) }
+    compacted
+}
+
+/// GC gated on every member's ack frontier; no acks -> no GC.
+pub fn RgaText.gc_acknowledged(mut t: RgaText, acks: Vec<Frontier>) -> u64 {
+    if acks.is_empty() { return 0 }
+    t.gc(Frontier.minimum(acks))
+}
+
+/// Checked insert. Err -- state unchanged, no partial insert -- on
+/// an invalid replica, oversized text, index past the end, a full
+/// state, or insufficient seq headroom for every character (seq is
+/// checked, never saturated into a colliding dot).
+pub fn RgaText.try_insert(mut t: RgaText, index: u64, text: str) -> Result<u64, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    if !valid_value(text) { return .Err("text too large") }
     let visible = rga_visible(t)
-    if index > visible.len() { return false }
-    if text.is_empty() { return true }
+    if index > visible.len() { return .Err("insert index past end") }
+    if text.is_empty() { return .Ok(0) }
+    let char_count: u64 = 0
+    for _c in text.chars() { char_count = char_count + 1 }
+    if t.nodes.len() > max_entries() || char_count > max_entries() - t.nodes.len() {
+        return .Err("rga_text state full")
+    }
+    let floor = rga_seq_floor(t)
+    if char_count > std.u64.MAX - floor {
+        return .Err("rga_text seq exhausted; rotate replica incarnation")
+    }
     let parent = if index == 0 { root_dot() } else { dot(visible[index - 1].replica, visible[index - 1].seq) }
-    t.seq = max_u64(t.seq, rga_max_seq(t.nodes))
+    t.seq = floor
     let next = copy_rga_nodes(t.nodes)
     for c in text.chars() {
         let scalar: u32 = c
-        t.seq = saturating_add_u64(t.seq, 1)
+        t.seq = t.seq + 1
         next.push(RgaNode {
             replica: t.replica.clone(),
             seq: t.seq,
@@ -980,8 +1842,15 @@ pub fn RgaText.insert(mut t: RgaText, index: u64, text: str) -> bool {
         })
         parent = dot(t.replica, t.seq)
     }
-    t.nodes = normalize_rga_nodes(next)
-    true
+    t.nodes = prune_rga_nodes(next, t.gc_ranges)
+    .Ok(char_count)
+}
+
+/// Insert text so its first character lands at visible index (0 is
+/// the head, len() appends). Returns false, changing nothing, on any
+/// try_insert failure. Each character becomes one node.
+pub fn RgaText.insert(mut t: RgaText, index: u64, text: str) -> bool {
+    t.try_insert(index, text) is .Ok(_)
 }
 
 pub fn RgaText.append(mut t: RgaText, text: str) -> bool {
@@ -1003,16 +1872,20 @@ pub fn RgaText.delete(mut t: RgaText, index: u64) -> bool {
 pub fn RgaText.delete_range(mut t: RgaText, index: u64, count: u64) -> u64 {
     let visible = rga_visible(t)
     if index >= visible.len() || count == 0 { return 0 }
-    let targets = Vec.new<Dot>()
+    // Remaining-count loop: index + count could overflow u64.
+    let target_set = std.Set.new<str>()
     let i = index
+    let remaining = count
     loop {
-        if i >= visible.len() || i >= index + count { break }
-        targets.push(dot(visible[i].replica, visible[i].seq))
+        if i >= visible.len() || remaining == 0 { break }
+        let _ = target_set.insert(dot_key(visible[i].replica, visible[i].seq))
         i = i + 1
+        remaining = remaining - 1
     }
+    let deleted_count = count - remaining
     let next = Vec.new<RgaNode>()
     for n in t.nodes {
-        let gone = n.deleted || targets.contains(dot(n.replica, n.seq))
+        let gone = n.deleted || target_set.contains(dot_key(n.replica, n.seq))
         next.push(RgaNode {
             replica: n.replica.clone(),
             seq: n.seq,
@@ -1022,11 +1895,12 @@ pub fn RgaText.delete_range(mut t: RgaText, index: u64, count: u64) -> u64 {
             deleted: gone,
         })
     }
-    t.nodes = normalize_rga_nodes(next)
-    targets.len()
+    t.nodes = prune_rga_nodes(next, t.gc_ranges)
+    deleted_count
 }
 
 pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
+    t.gc_ranges = merge_ranges(t.gc_ranges, other.gc_ranges)
     let next = copy_rga_nodes(t.nodes)
     for n in other.nodes {
         next.push(RgaNode {
@@ -1038,8 +1912,10 @@ pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
             deleted: n.deleted,
         })
     }
-    t.nodes = normalize_rga_nodes(next)
-    t.seq = max_u64(max_u64(t.seq, other.seq), rga_max_seq(t.nodes))
+    // Nodes covered by a compacted range stay deleted even when a
+    // stale pre-GC (or pre-delete) state reintroduces them.
+    t.nodes = prune_rga_nodes(next, t.gc_ranges)
+    t.seq = max_u64(other.seq, rga_seq_floor(t))
 }
 
 pub fn RgaText.merged(t: RgaText, other: RgaText) -> RgaText {
@@ -1049,8 +1925,8 @@ pub fn RgaText.merged(t: RgaText, other: RgaText) -> RgaText {
 }
 
 pub fn RgaText.equals(t: RgaText, other: RgaText) -> bool {
-    let left = normalize_rga_nodes(t.nodes)
-    let right = normalize_rga_nodes(other.nodes)
+    let left = prune_rga_nodes(t.nodes, t.gc_ranges)
+    let right = prune_rga_nodes(other.nodes, other.gc_ranges)
     if left.len() != right.len() { return false }
     let i: u64 = 0
     loop {
@@ -1065,12 +1941,32 @@ pub fn RgaText.equals(t: RgaText, other: RgaText) -> bool {
         }
         i = i + 1
     }
-    true
+    ranges_equal(t.gc_ranges, other.gc_ranges)
 }
 
 pub fn RgaText.to_json(t: RgaText) -> str {
     let out = t.duplicate()
-    out.nodes = normalize_rga_nodes(out.nodes)
+    out.nodes = prune_rga_nodes(out.nodes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    std.json.encode(out)
+}
+
+pub fn RgaText.try_to_json(t: RgaText) -> Result<str, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    .Ok(t.to_json())
+}
+
+/// Canonical replicated-state JSON: local replica blanked and seq
+/// reduced to the replicated maximum; converged replicas emit
+/// identical bytes. Comparison only, not decodable wire state.
+pub fn RgaText.canonical_json(t: RgaText) -> str {
+    let out = t.duplicate()
+    out.replica = ""
+    out.nodes = prune_rga_nodes(out.nodes, out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    let top = rga_max_seq(out.nodes)
+    for r in out.gc_ranges { top = max_u64(top, r.hi) }
+    out.seq = top
     std.json.encode(out)
 }
 
@@ -1081,14 +1977,17 @@ fn single_scalar(s: str) -> bool {
 }
 
 pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
+    if json_too_large(json) { return .Err("rga_text JSON too large") }
     let parsed = try std.json.decode<RgaText>(json)
     if parsed is .Err(_) { return .Err("invalid rga_text JSON") }
     let t = match parsed { .Ok(v) => v, .Err(_) => RgaText.new("invalid") }
     if t.version != 1 || t.kind != "rga_text" { return .Err("unsupported rga_text version or kind") }
-    if t.replica.is_empty() { return .Err("rga_text replica must not be empty") }
+    if !is_valid_replica_id(t.replica) { return .Err("rga_text replica invalid") }
+    if t.nodes.len() > max_entries() { return .Err("rga_text state too large") }
+    if !ranges_valid(t.gc_ranges) { return .Err("rga_text gc range invalid") }
     for n in t.nodes {
-        if n.replica.is_empty() || n.seq == 0 {
-            return .Err("rga_text node dot must name a replica and a positive seq")
+        if !is_valid_replica_id(n.replica) || n.seq == 0 {
+            return .Err("rga_text node dot invalid")
         }
         if !single_scalar(n.value) {
             return .Err("rga_text node value must be one character")
@@ -1096,8 +1995,12 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
         if (n.parent_seq == 0) != n.parent_replica.is_empty() {
             return .Err("rga_text parent must be the root dot or a full dot")
         }
+        if n.parent_seq != 0 && !is_valid_replica_id(n.parent_replica) {
+            return .Err("rga_text parent replica invalid")
+        }
     }
-    t.nodes = normalize_rga_nodes(t.nodes)
-    t.seq = max_u64(t.seq, rga_max_seq(t.nodes))
+    t.gc_ranges = normalize_ranges(t.gc_ranges)
+    t.nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    t.seq = rga_seq_floor(t)
     .Ok(t)
 }

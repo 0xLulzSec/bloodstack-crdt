@@ -432,3 +432,322 @@ test "three replicas converge under every merge order" {
         assert state.equals(orders[0])
     }
 }
+
+// ---------- hardening: frontier, GC, poisoning, limits ----------
+
+fn must_mv(r: Result<MVRegister, str>) -> MVRegister {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => MVRegister.new("unreachable") }
+}
+
+fn must_frontier(r: Result<Frontier, str>) -> Frontier {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v, .Err(_) => Frontier.new() }
+}
+
+fn big_value() -> str {
+    // 65 * 1024 = 66560 bytes, past max_value_len() = 65536.
+    let chunk = ""
+    let i: u64 = 0
+    loop {
+        if i >= 1024 { break }
+        chunk.push("x")
+        i = i + 1
+    }
+    let out = ""
+    let j: u64 = 0
+    loop {
+        if j >= 65 { break }
+        out.push(chunk)
+        j = j + 1
+    }
+    out
+}
+
+test "frontier minimum dominates and fails closed" {
+    let a = Frontier.new()
+    assert a.observe("phone", 5)
+    assert a.observe("laptop", 3)
+    assert !a.observe("", 9)
+    assert a.dominates("phone", 5)
+    assert !a.dominates("phone", 6)
+    assert a.dominates("phone", 0)
+    let b = Frontier.new()
+    b.observe("phone", 2)
+    // laptop missing from b: minimum drops it entirely.
+    let min = Frontier.minimum([a, b])
+    assert min.get("phone") == 2
+    assert min.get("laptop") == 0
+    assert Frontier.minimum([]).is_empty()
+    let back = must_frontier(Frontier.from_json(a.to_json()))
+    assert back.equals(a)
+    assert Frontier.from_json("{\"entries\":[{\"replica\":\"\",\"value\":1}]}") is .Err(_)
+}
+
+test "or-set fork from remove-only state never mints tombstoned dot" {
+    // Crafted/future-GC state: remove (x,5) with no add present.
+    let s = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"y\",\"seq\":0,\"adds\":[],\"removes\":[{\"replica\":\"x\",\"seq\":5}]}"))
+    let forked = s.with_replica("x")
+    let minted = forked.add("apple")
+    assert minted.seq == 6
+    assert forked.contains("apple")
+    // Same through a compacted GC range instead of a remove.
+    let g = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"y\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"x\",\"lo\":1,\"hi\":5}]}"))
+    let gforked = g.with_replica("x")
+    assert gforked.add("pear").seq == 6
+    assert gforked.contains("pear")
+}
+
+test "invalid replica ids fail closed on every type" {
+    assert !is_valid_replica_id("")
+    assert !is_valid_replica_id("a\nb")
+    assert is_valid_replica_id("phone-1")
+    assert GCounter.try_new("") is .Err(_)
+    assert PNCounter.try_new("") is .Err(_)
+    assert LWWRegister.try_new("") is .Err(_)
+    assert ORSet.try_new("") is .Err(_)
+    assert MVRegister.try_new("") is .Err(_)
+    assert RgaText.try_new("") is .Err(_)
+    // Legacy constructors stay inert instead of minting dot ("",1)
+    // that from_json would then reject.
+    let s = ORSet.new("")
+    assert s.add("apple").is_root()
+    assert s.is_empty()
+    assert s.try_add("apple") is .Err(_)
+    assert s.try_to_json() is .Err(_)
+    let t = RgaText.new("")
+    assert !t.append("x")
+    assert t.is_empty()
+    let c = GCounter.new("")
+    c.inc()
+    assert c.value() == 0
+    let r = LWWRegister.new("")
+    assert !r.set("x", 1)
+    assert !r.is_set()
+    // API-created valid state always round-trips.
+    let ok = ORSet.new("a")
+    ok.add("apple")
+    assert ORSet.from_json(ok.to_json()) is .Ok(_)
+    assert ok.try_with_replica("") is .Err(_)
+}
+
+test "seq exhaustion is explicit and changes nothing" {
+    let s = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":18446744073709551615,\"adds\":[],\"removes\":[]}"))
+    assert s.try_add("apple") is .Err(_)
+    assert s.add("apple").is_root()
+    assert s.is_empty()
+    let m = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"a\",\"seq\":18446744073709551615,\"entries\":[],\"removes\":[]}"))
+    assert m.try_set("x") is .Err(_)
+    assert !m.is_set()
+    // RGA: one seq slot left, two characters must fail atomically.
+    let t = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[]}"))
+    assert !t.append("xy")
+    assert t.is_empty()
+    assert t.append("x")
+    assert t.text() == "x"
+    assert !t.append("y")
+    assert t.text() == "x"
+    // Counter slot overflow: no silent saturation, state unchanged.
+    let c = must_g(GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551615}]}"))
+    assert c.try_increment(1) is .Err(_)
+    c.increment(1)
+    assert c.count_for("a") == 18446744073709551615
+}
+
+test "lww timestamp poisoning is rejected and legit write still wins" {
+    let r = LWWRegister.with_value("a", "real", 100)
+    assert !r.set("poison", 18446744073709551615)
+    let evil = must_lww(LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"poison\",\"timestamp\":18446744073709551614,\"writer\":\"evil\"}"))
+    // Legacy merge cannot know now; bounded merge rejects far-future.
+    assert !r.merge_bounded(evil, 100, 10)
+    assert r.value() == "real"
+    assert r.set_bounded("next", 105, 100, 10)
+    assert r.value() == "next"
+    assert !r.set_bounded("future", 1000, 100, 10)
+    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"p\",\"timestamp\":18446744073709551615,\"writer\":\"evil\"}") is .Err(_)
+    assert LWWRegister.from_json_bounded(evil.to_json(), 100, 10) is .Err(_)
+    assert LWWRegister.from_json_bounded(evil.to_json(), 18446744073709551614, 10) is .Ok(_)
+    assert lww_timestamp_within_drift(110, 100, 10)
+    assert !lww_timestamp_within_drift(111, 100, 10)
+}
+
+test "mv-register retains concurrent writes and resolves sequentially" {
+    let a = MVRegister.new("a")
+    a.set("red")
+    let b = a.with_replica("b")
+    a.set("blue")
+    b.set("green")
+    let ab = a.merged(b)
+    assert std.text.join(ab.values(), ",") == "blue,green"
+    assert ab.equals(b.merged(a))
+    assert ab.merged(ab).equals(ab)
+    // A set after seeing both resolves to one value everywhere.
+    let resolver = ab.with_replica("c")
+    resolver.set("blue")
+    assert std.text.join(ab.merged(resolver).values(), ",") == "blue"
+    assert std.text.join(resolver.merged(ab).values(), ",") == "blue"
+    let back = must_mv(MVRegister.from_json(ab.to_json()))
+    assert back.equals(ab)
+    assert MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"\",\"seq\":0,\"entries\":[],\"removes\":[]}") is .Err(_)
+}
+
+test "or-set gc is frontier gated and stale state cannot resurrect" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    a.add("pear")
+    let stale_add_only = a.duplicate()
+    assert a.remove("apple")
+    let stale_with_remove = a.duplicate()
+    // No acks / frontier that does not dominate: no compaction.
+    assert a.gc_acknowledged([]) == 0
+    let low = Frontier.new()
+    low.observe("b", 99)
+    assert a.gc(low) == 0
+    assert a.tombstone_count() == 1
+    // All members acked through a:2: compact.
+    let ack_a = Frontier.new()
+    ack_a.observe("a", 2)
+    let ack_b = Frontier.new()
+    ack_b.observe("a", 5)
+    assert a.gc_acknowledged([ack_a, ack_b]) == 1
+    assert a.tombstone_count() == 0
+    assert a.gc_range_count() == 1
+    assert std.text.join(a.values(), ",") == "pear"
+    // Stale pre-remove and pre-GC states merge back: no resurrection,
+    // and both merge directions converge to identical canonical bytes.
+    let merged1 = a.merged(stale_add_only)
+    let merged2 = stale_add_only.merged(a)
+    assert !merged1.contains("apple")
+    assert merged1.contains("pear")
+    assert merged1.canonical_json() == merged2.canonical_json()
+    assert !a.merged(stale_with_remove).contains("apple")
+    // GC state persists through JSON.
+    let back = must_or(ORSet.from_json(a.to_json()))
+    assert back.gc_range_count() == 1
+    assert !back.merged(stale_add_only).contains("apple")
+}
+
+test "rga gc compacts deleted leaves only and cannot resurrect" {
+    let t = RgaText.new("a")
+    t.append("cat")
+    let stale_pre_delete = t.duplicate()
+    assert t.delete_range(1, 2) == 2
+    assert t.text() == "c"
+    // No acks: nothing compacted.
+    assert t.gc_acknowledged([]) == 0
+    assert t.tombstone_count() == 2
+    let ack = Frontier.new()
+    ack.observe("a", 3)
+    // Deleted suffix chain collapses in one call.
+    assert t.gc(ack) == 2
+    assert t.tombstone_count() == 0
+    assert t.node_count() == 1
+    assert t.text() == "c"
+    assert t.merged(stale_pre_delete).text() == "c"
+    assert stale_pre_delete.merged(t).text() == "c"
+    let back = must_rga(RgaText.from_json(t.to_json()))
+    assert back.merged(stale_pre_delete).text() == "c"
+    // A deleted node with a live child is not a leaf: kept.
+    let u = RgaText.new("a")
+    u.append("hi")
+    assert u.delete(0)
+    let ack_u = Frontier.new()
+    ack_u.observe("a", 2)
+    assert u.gc(ack_u) == 0
+    assert u.text() == "i"
+    assert u.tombstone_count() == 1
+}
+
+test "canonical json and fork behaviour agree for converged replicas" {
+    let a = ORSet.new("a")
+    a.add("apple")
+    let b = ORSet.new("b")
+    b.add("pear")
+    let ab = a.merged(b)
+    let ba = b.merged(a)
+    assert ab.equals(ba)
+    assert ab.canonical_json() == ba.canonical_json()
+    // Equal replicated state forked to the same new replica mints
+    // the same next dot on both sides.
+    let fork1 = ab.with_replica("c")
+    let fork2 = ba.with_replica("c")
+    assert fork1.add("plum").seq == fork2.add("plum").seq
+    let x = RgaText.new("a")
+    x.append("hi")
+    let y = x.with_replica("b")
+    y.append("!")
+    assert x.merged(y).canonical_json() == y.merged(x).canonical_json()
+    let g1 = GCounter.new("a")
+    g1.increment(2)
+    let g2 = GCounter.new("b")
+    g2.increment(3)
+    assert g1.merged(g2).canonical_json() == g2.merged(g1).canonical_json()
+}
+
+test "oversized values and crafted ranges are rejected" {
+    let big = big_value()
+    assert big.len() > max_value_len()
+    let s = ORSet.new("a")
+    assert s.try_add(big) is .Err(_)
+    assert s.is_empty()
+    let r = LWWRegister.new("a")
+    assert !r.set(big, 1)
+    let t = RgaText.new("a")
+    assert !t.append(big)
+    assert t.is_empty()
+    // Invalid GC range (lo > hi) and control-char replica on the wire.
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":5,\"hi\":2}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[],\"gc_ranges\":[{\"replica\":\"a\",\"lo\":0,\"hi\":2}]}") is .Err(_)
+}
+
+test "rga delete range count overflow and orphan parent reservation" {
+    let t = RgaText.new("a")
+    t.append("cat")
+    assert t.delete_range(1, 18446744073709551615) == 2
+    assert t.text() == "c"
+    // Orphan reserving parent (a,5): forking to "a" must not mint 5.
+    let orphan = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"b\",\"seq\":6,\"nodes\":[{\"replica\":\"a\",\"seq\":6,\"parent_replica\":\"a\",\"parent_seq\":5,\"value\":\"i\",\"deleted\":false}]}"))
+    let forked = orphan.with_replica("a")
+    assert forked.append("!")
+    assert forked.to_json().contains("\"seq\":7")
+}
+
+test "or-set and rga converge under every merge order of three" {
+    let a = ORSet.new("a")
+    a.add("one")
+    let b = ORSet.new("b")
+    b.add("two")
+    b.remove("two")
+    let c = ORSet.new("c")
+    c.add("three")
+    let orders = [
+        a.merged(b).merged(c),
+        a.merged(c).merged(b),
+        b.merged(a).merged(c),
+        b.merged(c).merged(a),
+        c.merged(a).merged(b),
+        c.merged(b).merged(a),
+    ]
+    for state in orders {
+        assert std.text.join(state.values(), ",") == "one,three"
+        assert state.canonical_json() == orders[0].canonical_json()
+    }
+    let x = RgaText.new("a")
+    x.append("one")
+    let y = RgaText.new("b")
+    y.append("two")
+    let z = RgaText.new("c")
+    z.append("six")
+    let text_orders = [
+        x.merged(y).merged(z),
+        x.merged(z).merged(y),
+        y.merged(x).merged(z),
+        y.merged(z).merged(x),
+        z.merged(x).merged(y),
+        z.merged(y).merged(x),
+    ]
+    for state in text_orders {
+        assert state.text() == text_orders[0].text()
+        assert state.canonical_json() == text_orders[0].canonical_json()
+    }
+}
