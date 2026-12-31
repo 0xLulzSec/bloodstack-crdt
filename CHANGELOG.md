@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Fixed
 
 - External audit (2026-12-31) regression pins: crafted bare
@@ -186,8 +188,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - G-Counter and PN-Counter with per-replica slots and saturating sums.
@@ -196,5 +196,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - RGA text sequence with Lamport-clocked character nodes and tombstone deletes.
 - Canonical JSON encode/decode for every type, with version and kind checks.
 - Merge commutativity, idempotence, and associativity tests for every type.
+
+### Honest limits
+
+- The unsigned merge/ack paths have no authentication and no
+  path encrypts state: a peer that can write valid state can
+  write wrong state, and merge trusts whatever state it is
+  handed. Signed envelopes authenticate only as far as their
+  key model goes (shared-key HMAC is group authentication; the
+  Ed25519 form needs a trusted per-replica key registry this
+  package does not provide). Values are strings and counters,
+  RGA has no rich-text attributes or undo, and without
+  frontier-gated GC a remove-heavy delta stays tombstone-sized.
+  Nothing here is audited or certified.
 
 Tested with Blood toolchain 0.0.28.
