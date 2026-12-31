@@ -194,8 +194,9 @@ stale write changes nothing.
 {"version":1,"kind":"lww_register","replica":"phone","value":"Final","timestamp":120,"writer":"laptop"}
 ```
 
-A timestamp of `u64::MAX`, an invalid writer, or an oversized value
-is always rejected. The legacy `set`/`merge`/`apply_delta` cannot
+A sentinel timestamp (`u64::MAX - 1` or `u64::MAX`), an invalid
+writer, or an oversized value is always rejected, on the default
+path as well as the bounded one. The legacy `set`/`merge`/`apply_delta` cannot
 know "now", so for untrusted peers use the `*_bounded` forms
 (including `apply_delta_bounded` — the delta path must not bypass
 the bound) with a local clock reading and maximum drift
@@ -294,13 +295,21 @@ assert b.merged(a).text() == "cYXat"
 A node whose parent state has not arrived yet reads at the head and
 settles under its parent once that state merges in. Indexes count
 visible characters, not bytes, so `len()` and `insert` agree on
-multi-byte text. A `seq` of `u64::MAX` is the Lamport exhaustion
-sentinel: `from_json` rejects it (a crafted MAX clock would brick
-every insert on any merging replica) and `try_to_json` refuses to
-emit it. If a genuine MAX-seq node merges in and exhausts the
-current replica, `with_replica` to a fresh incarnation recovers —
-dots stay unique and convergence stays deterministic, only insert
-positioning against MAX-seq siblings degrades.
+multi-byte text. Sentinel seq values (`u64::MAX - 1` / `u64::MAX`)
+are the Lamport exhaustion poison: `from_json` rejects them in the
+stored clock, nodes, parents, and GC ranges (a crafted sentinel
+would brick every insert on any merging replica and spread),
+`merge`/`apply_delta` drop them instead of adopting them, and
+`try_to_json` refuses to emit them. The same sentinel policy
+covers every sequence-like quantity in this package — OR-Set /
+MV-Register dots, counter slots, frontier/ack values, LWW
+timestamps, membership epoch/ack-round/clock/lease — with
+`u64::MAX - 2` as the last admissible value; local writes never
+mint into the sentinel band. If a genuine top-of-range node merges
+in and exhausts the current replica, `with_replica` to a fresh
+incarnation recovers — dots stay unique and convergence stays
+deterministic, only insert positioning against top-of-range
+siblings degrades.
 
 ```json
 {"version":1,"kind":"rga_text","replica":"phone","seq":4,"nodes":[{"replica":"laptop","seq":4,"parent_replica":"phone","parent_seq":1,"value":"X","deleted":false},{"replica":"phone","seq":1,"parent_replica":"","parent_seq":0,"value":"c","deleted":false},{"replica":"phone","seq":2,"parent_replica":"phone","parent_seq":1,"value":"a","deleted":false},{"replica":"phone","seq":3,"parent_replica":"phone","parent_seq":2,"value":"t","deleted":false},{"replica":"phone","seq":4,"parent_replica":"phone","parent_seq":1,"value":"Y","deleted":false}]}
@@ -369,8 +378,11 @@ leave `last_now` untouched, so a far-future `now` on a rejected
 call cannot freeze the view and expire every live lease with it.
 Observing a known member's expiry, a successful prune, and the
 coordinator queries (`stable_frontier`, `active_members`) do
-latch. A view whose latched clock is `u64::MAX` is bricked (no
-lease can be live at MAX), so `from_json` and `adopt` reject it.
+latch. A sentinel clock reading (`u64::MAX - 1` / `u64::MAX`) is
+ignored by `observe_time` instead of latched, and a view whose
+stored clock, epoch, ack round, or lease expiry is a sentinel is
+bricked by construction, so `from_json`, `adopt`, and `try_new`
+reject it.
 
 ```blood
 let view = Membership.new()
@@ -392,8 +404,8 @@ live member that has not acked this round blocks the frontier, while
 an expired member stops blocking it (`prune_expired` removes it).
 `epoch` bumps on every join/leave/prune and fences stale writers via
 `fence` / `validate_fence`. `adopt(other)` takes a strictly newer
-epoch wholesale and rejects stale views, an exhausted `u64::MAX`
-epoch (adopting it would brick the view), and structurally invalid
+epoch wholesale and rejects stale views, a sentinel epoch or ack
+round (adopting one would brick the view), and structurally invalid
 views; the clock latch never regresses across adoption. That is
 view transfer, not consensus: two coordinators minting the same
 epoch is a split brain this type does not solve. Membership state round-trips as validated
@@ -413,7 +425,7 @@ coordinator cannot.
 
 The plain `to_json` / `from_json` / `merge` / `ack` paths are
 unauthenticated: bounded validation (size caps, drift bound,
-`u64::MAX` sentinels) limits the blast radius of crafted state —
+sentinel rejection) limits the blast radius of crafted state —
 a GC range pruning another replica's dots, a pre-tombstoned
 future dot, a spoofed LWW writer, a lying ack frontier — but it
 cannot tell honest state from well-formed forged state. Two
@@ -422,7 +434,12 @@ and drop the payload untouched when verification fails. Both bind
 the state kind, the sender, and a caller-chosen context (a
 document/session id, or epoch+round for acks) into the
 authentication, so an envelope cannot be spliced across types or
-replayed into another document, epoch, or ack round. Relayed
+replayed into another document, epoch, or ack round. Context must
+be non-empty — it is the replay boundary, and an empty one is
+refused on both sign and verify. Same-context replay of a state
+envelope remains possible and is harmless for state (merge is
+idempotent and an old state cannot regress a newer one); acks bind
+epoch+round, so a captured ack cannot gate a later round's GC. Relayed
 contents are authenticated as the sender's assertion, not as
 each contained dot's origin.
 
@@ -439,7 +456,9 @@ Every type has `to_signed_json(key, context)` /
 `from_signed_json(key, expected_sender, context, envelope)`
 (G-Counter, PN-Counter, LWW-Register, MV-Register, OR-Set, RGA;
 an unset LWW register has no writer and refuses to sign, and the
-decoded replica/writer must match the envelope sender). The
+decoded replica/writer must match the envelope sender — counters
+included, even when `expected_sender` is `""` for group
+authentication). The
 generic forms are `sign_envelope` / `verify_envelope`, with
 `signed_envelope_sender` as an unverified peek for selecting a
 per-replica key. Acks: `sign_ack_envelope(key, replica, epoch,

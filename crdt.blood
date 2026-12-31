@@ -24,6 +24,22 @@ namespace bloodstack_crdt
 // Mutations that can fail have try_* forms returning Result; the
 // legacy forms fail closed (no-op / root dot / false) instead of
 // minting a colliding dot or poisoning state.
+//
+// Sentinel policy (audit 2026-12-31, BLOODSTACK-CRDT-01..04): the
+// top two u64 values, MAX-1 and MAX, are exhaustion sentinels for
+// every replicated sequence-like quantity -- dot/node/parent seq,
+// GC range hi, counter slot, frontier/ack value, LWW timestamp,
+// membership epoch/ack_round/last_now/lease expiry. One crafted
+// state carrying a sentinel seq for a victim replica used to heal
+// the victim's seq to MAX on merge, bricking that identity forever
+// and spreading to every replica that merged the infected state.
+// Sentinels are therefore rejected fail-closed at every ingress
+// (from_json, signed envelopes via from_json), dropped -- never
+// adopted -- by merge/apply_delta, refused by try_to_json so local
+// state cannot emit what ingress rejects, and never minted by a
+// local write (the last admissible value is MAX-2; reaching it is
+// genuine end-of-life for that quantity and recovery is rotating
+// to a fresh replica incarnation / view, as before).
 
 /// A dot identifies one event minted by one replica: (replica, seq).
 /// The root dot ("", 0) is the sentinel parent of a text sequence.
@@ -58,6 +74,13 @@ fn max_u64(a: u64, b: u64) -> u64 {
 fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
+
+/// The shared exhaustion-sentinel predicate: MAX-1 and MAX are
+/// never admissible replicated seq/timestamp/epoch/slot values
+/// (see the sentinel policy in the file header). Every ingress,
+/// merge, mint, and try_to_json path checks this one predicate so
+/// the paths cannot drift apart again.
+fn is_sentinel_u64(v: u64) -> bool { v >= std.u64.MAX - 1 }
 
 /// Ingress / identity bounds. Generous for documents, small enough
 /// that one crafted state cannot exhaust memory on decode.
@@ -222,7 +245,7 @@ fn normalize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
     })
     let out = Vec.new<CountEntry>()
     for e in sorted {
-        if e.value == 0 { continue }
+        if e.value == 0 || is_sentinel_u64(e.value) { continue }
         if out.len() > 0 && out[out.len() - 1].replica == e.replica {
             // Sorted ascending by value within a replica, so the last
             // entry for a replica is the largest; replace it in place.
@@ -234,10 +257,37 @@ fn normalize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
     out
 }
 
+fn counts_has_sentinel(entries: Vec<CountEntry>) -> bool {
+    for e in entries {
+        if is_sentinel_u64(e.value) { return true }
+    }
+    false
+}
+
+/// Drop sentinel slots, keeping canonical order. Merge applies
+/// this to both sides: a sentinel slot is poison (it would brick
+/// that replica's increments forever), never a value to adopt or
+/// keep, and dropping it lets the honest slot from the other side
+/// survive instead of the whole replica entry vanishing.
+fn sanitize_counts(entries: Vec<CountEntry>) -> Vec<CountEntry> {
+    if !counts_has_sentinel(entries) { return copy_counts(entries) }
+    let out = Vec.new<CountEntry>()
+    for e in entries {
+        if !is_sentinel_u64(e.value) {
+            out.push(CountEntry { replica: e.replica.clone(), value: e.value })
+        }
+    }
+    out
+}
+
 /// Linear merge of two canonical count lists (sorted, one entry per
 /// replica, no zeros -- the invariant every constructor maintains).
-/// Per-replica maximum; O(|a| + |b|), no sort.
-fn merge_counts(a: Vec<CountEntry>, b: Vec<CountEntry>) -> Vec<CountEntry> {
+/// Per-replica maximum; O(|a| + |b|), no sort. Sentinel slots on
+/// either side are dropped first (sanitize_counts), so merge can
+/// never adopt -- or retain -- a bricked slot.
+fn merge_counts(a_in: Vec<CountEntry>, b_in: Vec<CountEntry>) -> Vec<CountEntry> {
+    let a = sanitize_counts(a_in)
+    let b = sanitize_counts(b_in)
     let out = Vec.new<CountEntry>()
     let i: u64 = 0
     let j: u64 = 0
@@ -320,13 +370,19 @@ fn try_bump_count(mut entries: Vec<CountEntry>, replica: str, by: u64) -> Result
     // counter with many replicas quadratic-log per write.
     let idx = counts_lower_bound(entries, replica)
     if idx < entries.len() && entries[idx].replica == replica {
-        if by > std.u64.MAX - entries[idx].value {
+        // Never mint a sentinel slot: the result must stay at or
+        // below MAX-2, the last admissible value.
+        if is_sentinel_u64(entries[idx].value)
+            || by > (std.u64.MAX - 2) - entries[idx].value {
             return .Err("counter slot overflow; rotate replica incarnation")
         }
         entries[idx].value = entries[idx].value + by
         return .Ok(entries[idx].value)
     }
     if by == 0 { return .Ok(0) }
+    if is_sentinel_u64(by) {
+        return .Err("counter slot overflow; rotate replica incarnation")
+    }
     let inserted = try entries.insert(idx, CountEntry { replica: replica.clone(), value: by })
     if inserted is .Err(_) { return .Err("counter slot insert failed") }
     .Ok(by)
@@ -352,22 +408,43 @@ fn counts_equal(a: Vec<CountEntry>, b: Vec<CountEntry>) -> bool {
 fn counts_valid(entries: Vec<CountEntry>) -> bool {
     if entries.len() > max_entries() { return false }
     for e in entries {
-        if !is_valid_replica_id(e.replica) { return false }
+        if !is_valid_replica_id(e.replica) || is_sentinel_u64(e.value) {
+            return false
+        }
     }
     true
 }
 
-/// Frontier/ack entries: as counts_valid, plus value != u64::MAX.
-/// A counter slot may legitimately reach MAX, but an ack claiming
-/// MAX dominates every tombstone that will ever exist, so GC gated
-/// on it compacts unconditionally; MAX is the exhaustion sentinel
-/// here too. This is bounded validation only -- a lying ack below
-/// MAX is indistinguishable from a true one without authentication
-/// (see the signed envelope / ack_signed).
+/// Frontier/ack entries: the same validation as counter slots,
+/// sentinel values included. An ack claiming MAX-1/MAX dominates
+/// every tombstone that will ever exist, so GC gated on it would
+/// compact unconditionally; a counter slot at a sentinel value
+/// bricks that replica's increments the same way. This is bounded
+/// validation only -- a lying ack below the sentinel is
+/// indistinguishable from a true one without authentication (see
+/// the signed envelope / ack_signed).
 fn frontier_entries_valid(entries: Vec<CountEntry>) -> bool {
-    if !counts_valid(entries) { return false }
-    for e in entries {
-        if e.value == std.u64.MAX { return false }
+    counts_valid(entries)
+}
+
+/// In-memory frontier shape every constructor maintains: sorted by
+/// replica, one entry per replica, no zeros, no sentinels. The
+/// gc/ack/delta gates require this canonical form, not just
+/// frontier_entries_valid: Frontier.get binary-searches entries,
+/// so a hand-assembled unsorted or duplicate-entry frontier could
+/// otherwise over-claim through dominates() while looking valid.
+/// JSON ingress stays lenient (from_json normalizes); only the
+/// in-memory gates that act on the frontier are strict.
+fn frontier_canonical_valid(entries: Vec<CountEntry>) -> bool {
+    if !frontier_entries_valid(entries) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        if entries[i].value == 0 { return false }
+        if i > 0 && entries[i - 1].replica >= entries[i].replica {
+            return false
+        }
+        i = i + 1
     }
     true
 }
@@ -393,9 +470,13 @@ pub fn Frontier.duplicate(f: Frontier) -> Frontier {
 }
 
 /// Record that `replica` has been observed/acked through `seq`.
-/// Returns false for an invalid replica id.
+/// Returns false -- frontier unchanged -- for an invalid replica
+/// id or a sentinel seq: an ack at MAX-1/MAX would dominate every
+/// future dot and let GC/delta skip data nobody acked, the same
+/// poison the JSON path rejects, so the in-memory path rejects it
+/// too instead of laundering it into a stored ack.
 pub fn Frontier.observe(mut f: Frontier, replica: str, seq: u64) -> bool {
-    if !is_valid_replica_id(replica) { return false }
+    if !is_valid_replica_id(replica) || is_sentinel_u64(seq) { return false }
     if seq == 0 { return true }
     // Binary-search update over canonical entries, as in
     // try_bump_count: observe-per-ack must not re-sort the frontier.
@@ -419,8 +500,21 @@ pub fn Frontier.dominates(f: Frontier, replica: str, seq: u64) -> bool {
 }
 
 pub fn Frontier.merge(mut f: Frontier, other: Frontier) {
-    if counts_dominates(f.entries, other.entries) { return }
+    if !counts_has_sentinel(f.entries) && !counts_has_sentinel(other.entries)
+        && counts_dominates(f.entries, other.entries) { return }
     f.entries = merge_counts(f.entries, other.entries)
+}
+
+/// The frontier itself when it is canonical, else an empty
+/// frontier: delta_since gates on this so a sentinel or
+/// hand-assembled frontier under-delivers nothing -- the delta
+/// falls back to full state instead of trusting the claim.
+fn frontier_or_empty(f: Frontier) -> Frontier {
+    if frontier_canonical_valid(f.entries) {
+        Frontier { entries: copy_counts(f.entries) }
+    } else {
+        Frontier.new()
+    }
 }
 
 pub fn Frontier.merged(f: Frontier, other: Frontier) -> Frontier {
@@ -462,12 +556,38 @@ pub fn Frontier.minimum(frontiers: Vec<Frontier>) -> Frontier {
     let low = std.Map.new<str, u64>()
     let seen = std.Map.new<str, u64>()
     for f in frontiers {
+        // Fold each frontier once per replica, at that frontier's
+        // maximum for the replica: duplicate entries inside one
+        // hand-assembled frontier must not count as acks from
+        // several members, or a replica could pass the minimum
+        // while one member never acked it. Sentinel entries are
+        // not acks at all and never count.
+        let own = std.Map.new<str, u64>()
         for e in f.entries {
+            if is_sentinel_u64(e.value) || !is_valid_replica_id(e.replica) {
+                continue
+            }
+            let prior_own = match own.lookup(e.replica.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            if e.value > prior_own {
+                own.insert(e.replica.clone(), e.value)
+            }
+        }
+        for e in f.entries {
+            let value = match own.lookup(e.replica.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            if value == 0 { continue }
+            // Consume the folded entry so duplicates fold once.
+            own.insert(e.replica.clone(), 0)
             let prior = match low.lookup(e.replica.clone()) {
                 .Some(v) => v,
-                .None => e.value,
+                .None => value,
             }
-            low.insert(e.replica.clone(), if e.value < prior { e.value } else { prior })
+            low.insert(e.replica.clone(), if value < prior { value } else { prior })
             let count = match seen.lookup(e.replica.clone()) {
                 .Some(v) => v,
                 .None => 0,
@@ -476,7 +596,9 @@ pub fn Frontier.minimum(frontiers: Vec<Frontier>) -> Frontier {
         }
     }
     let out = Vec.new<CountEntry>()
+    let emitted = std.Set.new<str>()
     for e in frontiers[0].entries {
+        if !emitted.insert(e.replica.clone()) { continue }
         let count = match seen.lookup(e.replica.clone()) {
             .Some(v) => v,
             .None => 0,
@@ -486,12 +608,14 @@ pub fn Frontier.minimum(frontiers: Vec<Frontier>) -> Frontier {
                 .Some(v) => v,
                 .None => 0,
             }
-            if value > 0 {
+            if value > 0 && !is_sentinel_u64(value) {
                 out.push(CountEntry { replica: e.replica.clone(), value: value })
             }
         }
     }
-    Frontier { entries: out }
+    // Canonical form (sorted, deduped) whatever order the first
+    // frontier arrived in: Frontier.get binary-searches entries.
+    Frontier { entries: normalize_counts(out) }
 }
 
 pub fn Frontier.to_json(f: Frontier) -> str {
@@ -555,7 +679,7 @@ fn normalize_ranges(ranges: Vec<DotRange>) -> Vec<DotRange> {
     })
     let out = Vec.new<DotRange>()
     for r in sorted {
-        if r.lo == 0 || r.hi < r.lo { continue }
+        if r.lo == 0 || r.hi < r.lo || is_sentinel_u64(r.hi) { continue }
         if out.len() > 0 && out[out.len() - 1].replica == r.replica {
             let last_hi = out[out.len() - 1].hi
             if r.lo <= last_hi || (last_hi < std.u64.MAX && r.lo == last_hi + 1) {
@@ -594,13 +718,13 @@ fn ranges_cover(ranges: Vec<DotRange>, replica: str, seq: u64) -> bool {
 fn ranges_valid(ranges: Vec<DotRange>) -> bool {
     if ranges.len() > max_entries() { return false }
     for r in ranges {
-        // hi == u64::MAX is the exhaustion sentinel (as with the
-        // LWW timestamp / RGA seq): a crafted 1..=MAX range would
-        // prune every present and future dot of that replica and
-        // heal its seq to MAX. Legit GC at exactly MAX must rotate
-        // the replica incarnation before shipping state.
+        // A sentinel hi is the exhaustion poison: a crafted
+        // 1..=MAX-1 range would prune every present and future
+        // dot of that replica and heal its seq to the sentinel.
+        // Legit GC reaching the sentinel must rotate the replica
+        // incarnation before shipping state.
         if !is_valid_replica_id(r.replica) || r.lo == 0 || r.hi < r.lo
-            || r.hi == std.u64.MAX {
+            || is_sentinel_u64(r.hi) {
             return false
         }
     }
@@ -660,7 +784,7 @@ fn ranges_dominate(a: Vec<DotRange>, b: Vec<DotRange>) -> bool {
 }
 
 fn push_range_coalesced(mut out: Vec<DotRange>, r: DotRange) {
-    if r.lo == 0 || r.hi < r.lo { return }
+    if r.lo == 0 || r.hi < r.lo || is_sentinel_u64(r.hi) { return }
     if out.len() > 0 && out[out.len() - 1].replica == r.replica {
         let last_hi = out[out.len() - 1].hi
         if r.lo <= last_hi || (last_hi < std.u64.MAX && r.lo == last_hi + 1) {
@@ -685,6 +809,27 @@ fn merge_ranges(a: Vec<DotRange>, b: Vec<DotRange>) -> Vec<DotRange> {
         } else {
             push_range_coalesced(mut out, b[j])
             j = j + 1
+        }
+    }
+    out
+}
+
+fn ranges_has_sentinel(ranges: Vec<DotRange>) -> bool {
+    for r in ranges {
+        if is_sentinel_u64(r.hi) { return true }
+    }
+    false
+}
+
+/// Drop sentinel ranges, keeping canonical order: merge applies
+/// this to both sides so a crafted range can neither prune a
+/// victim's dots nor heal its seq to the sentinel.
+fn sanitize_ranges(ranges: Vec<DotRange>) -> Vec<DotRange> {
+    if !ranges_has_sentinel(ranges) { return copy_ranges(ranges) }
+    let out = Vec.new<DotRange>()
+    for r in ranges {
+        if !is_sentinel_u64(r.hi) {
+            out.push(DotRange { replica: r.replica.clone(), lo: r.lo, hi: r.hi })
         }
     }
     out
@@ -761,11 +906,12 @@ pub fn GCounter.count_for(c: GCounter, replica: str) -> u64 {
 /// A frontier is a per-document, per-type assertion -- do not reuse
 /// one type's frontier to cut another type's delta or gate its GC.
 pub fn GCounter.frontier(c: GCounter) -> Frontier {
-    Frontier { entries: copy_counts(c.counts) }
+    Frontier { entries: sanitize_counts(c.counts) }
 }
 
 pub fn GCounter.merge(mut c: GCounter, other: GCounter) {
-    if counts_dominates(c.counts, other.counts) { return }
+    if !counts_has_sentinel(c.counts) && !counts_has_sentinel(other.counts)
+        && counts_dominates(c.counts, other.counts) { return }
     c.counts = merge_counts(c.counts, other.counts)
 }
 
@@ -914,7 +1060,7 @@ pub fn PNCounter.negative_value(c: PNCounter) -> u64 { counts_value(c.negative) 
 /// ships the negative half in full (like tombstones) and the
 /// frontier only gates the positive half.
 pub fn PNCounter.frontier(c: PNCounter) -> Frontier {
-    Frontier { entries: copy_counts(c.positive) }
+    Frontier { entries: sanitize_counts(c.positive) }
 }
 
 /// Positive minus negative, saturated to the i64 range.
@@ -933,10 +1079,12 @@ pub fn PNCounter.value(c: PNCounter) -> i64 {
 }
 
 pub fn PNCounter.merge(mut c: PNCounter, other: PNCounter) {
-    if !counts_dominates(c.positive, other.positive) {
+    if counts_has_sentinel(c.positive) || counts_has_sentinel(other.positive)
+        || !counts_dominates(c.positive, other.positive) {
         c.positive = merge_counts(c.positive, other.positive)
     }
-    if !counts_dominates(c.negative, other.negative) {
+    if counts_has_sentinel(c.negative) || counts_has_sentinel(other.negative)
+        || !counts_dominates(c.negative, other.negative) {
         c.negative = merge_counts(c.negative, other.negative)
     }
 }
@@ -1002,10 +1150,11 @@ pub fn PNCounter.from_json(json: str) -> Result<PNCounter, str> {
 /// every replica. Supply timestamps from a monotonic source (a logical
 /// clock, or wall time in a fixed unit) per writer.
 ///
-/// Poisoning guard: timestamp u64::MAX, an invalid writer, and an
-/// oversized value are always rejected (set/merge/from_json). The
-/// legacy set/merge cannot know "now", so a merely far-future (but
-/// not MAX) timestamp from an untrusted peer can still win there;
+/// Poisoning guard: a sentinel timestamp (MAX-1/MAX), an invalid
+/// writer, and an oversized value are always rejected
+/// (set/merge/from_json). The legacy set/merge cannot know "now",
+/// so a merely far-future (but below-sentinel) timestamp from an
+/// untrusted peer can still win there;
 /// use set_bounded / merge_bounded / from_json_bounded with a local
 /// clock reading and a maximum drift for untrusted input -- that is
 /// the HLC-style guard, and rejected writes never enter state, so a
@@ -1084,13 +1233,16 @@ pub fn LWWRegister.try_with_replica(r: LWWRegister, replica: str) -> Result<LWWR
 }
 
 fn lww_admissible(value: str, timestamp: u64, writer: str) -> bool {
-    is_valid_replica_id(writer) && valid_value(value) && timestamp != std.u64.MAX
+    is_valid_replica_id(writer) && valid_value(value)
+        && !is_sentinel_u64(timestamp)
 }
 
 /// True when `timestamp` is within `max_drift` ahead of the local
-/// clock reading `now` (same unit as timestamps) and not u64::MAX.
+/// clock reading `now` (same unit as timestamps) and not a
+/// sentinel value -- a sentinel timestamp is inadmissible even
+/// when `now` itself claims to be that far in the future.
 pub fn lww_timestamp_within_drift(timestamp: u64, now: u64, max_drift: u64) -> bool {
-    if timestamp == std.u64.MAX { return false }
+    if is_sentinel_u64(timestamp) { return false }
     if timestamp <= now { return true }
     timestamp - now <= max_drift
 }
@@ -1262,6 +1414,51 @@ fn copy_dots(dots: Vec<Dot>) -> Vec<Dot> {
     out
 }
 
+fn or_entries_has_sentinel(entries: Vec<OrEntry>) -> bool {
+    for e in entries {
+        if is_sentinel_u64(e.seq) { return true }
+    }
+    false
+}
+
+fn dots_has_sentinel(dots: Vec<Dot>) -> bool {
+    for d in dots {
+        if is_sentinel_u64(d.seq) { return true }
+    }
+    false
+}
+
+fn or_state_has_sentinel(
+    adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>,
+) -> bool {
+    or_entries_has_sentinel(adds) || dots_has_sentinel(removes)
+        || ranges_has_sentinel(ranges)
+}
+
+/// Drop sentinel-dot entries, keeping canonical order. Merge and
+/// fork apply this to both sides: a sentinel dot for a victim
+/// replica must never enter state, heal the victim's seq, or
+/// spread through to_json.
+fn sanitize_or_entries(entries: Vec<OrEntry>) -> Vec<OrEntry> {
+    if !or_entries_has_sentinel(entries) { return copy_or_entries(entries) }
+    let out = Vec.new<OrEntry>()
+    for e in entries {
+        if !is_sentinel_u64(e.seq) {
+            out.push(OrEntry { value: e.value.clone(), replica: e.replica.clone(), seq: e.seq })
+        }
+    }
+    out
+}
+
+fn sanitize_dots(dots: Vec<Dot>) -> Vec<Dot> {
+    if !dots_has_sentinel(dots) { return copy_dots(dots) }
+    let out = Vec.new<Dot>()
+    for d in dots {
+        if !is_sentinel_u64(d.seq) { out.push(dot(d.replica, d.seq)) }
+    }
+    out
+}
+
 /// Canonical adds: sorted by (replica, seq), one entry per dot. A dot
 /// seen with two values (only possible when replica ids collide or
 /// state was hand-crafted) keeps the smaller value, deterministically
@@ -1279,6 +1476,7 @@ fn normalize_or_entries(entries: Vec<OrEntry>) -> Vec<OrEntry> {
     })
     let out = Vec.new<OrEntry>()
     for e in sorted {
+        if is_sentinel_u64(e.seq) { continue }
         if out.len() > 0 && out[out.len() - 1].replica == e.replica && out[out.len() - 1].seq == e.seq {
             continue
         }
@@ -1298,6 +1496,7 @@ fn normalize_dots(dots: Vec<Dot>) -> Vec<Dot> {
     })
     let out = Vec.new<Dot>()
     for d in sorted {
+        if is_sentinel_u64(d.seq) { continue }
         if out.len() > 0 && out[out.len() - 1].equals(d) { continue }
         out.push(dot(d.replica, d.seq))
     }
@@ -1532,7 +1731,7 @@ fn or_frontier(adds: Vec<OrEntry>, removes: Vec<Dot>, ranges: Vec<DotRange>) -> 
     let intervals = merge_ranges(dot_ranges, ranges)
     let entries = Vec.new<CountEntry>()
     for interval in intervals {
-        if interval.lo == 1 {
+        if interval.lo == 1 && !is_sentinel_u64(interval.hi) {
             entries.push(CountEntry { replica: interval.replica.clone(), value: interval.hi })
         }
     }
@@ -1559,8 +1758,15 @@ pub fn ORSet.duplicate(s: ORSet) -> ORSet {
 /// reports it as an Err instead.
 pub fn ORSet.with_replica(s: ORSet, replica: str) -> ORSet {
     let out = s.duplicate()
+    out.adds = sanitize_or_entries(out.adds)
+    out.removes = sanitize_dots(out.removes)
+    out.gc_ranges = sanitize_ranges(out.gc_ranges)
     let derived = or_own_seq_all(out.adds, out.removes, out.gc_ranges, replica)
-    out.seq = if replica == s.replica { max_u64(s.seq, derived) } else { derived }
+    out.seq = if replica == s.replica && !is_sentinel_u64(s.seq) {
+        max_u64(s.seq, derived)
+    } else {
+        derived
+    }
     out.replica = replica.clone()
     out
 }
@@ -1571,8 +1777,9 @@ pub fn ORSet.try_with_replica(s: ORSet, replica: str) -> Result<ORSet, str> {
 }
 
 /// Checked add. Err -- state unchanged -- on an invalid replica id,
-/// an oversized value, a full state, or an exhausted seq (u64::MAX:
-/// rotate to a fresh replica incarnation instead of reusing a dot).
+/// an oversized value, a full state, or an exhausted seq (minting
+/// would reach a sentinel value: rotate to a fresh replica
+/// incarnation instead of reusing a dot).
 pub fn ORSet.try_add(mut s: ORSet, value: str) -> Result<Dot, str> {
     if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
     if !valid_value(value) { return .Err("value too large") }
@@ -1580,7 +1787,7 @@ pub fn ORSet.try_add(mut s: ORSet, value: str) -> Result<Dot, str> {
     // Invariant: s.seq is at or above every dot this replica minted
     // in this state (constructors, merge, decode, and GC all heal
     // it), so minting is O(1) here, not a rescan.
-    if s.seq == std.u64.MAX { return .Err("or_set seq exhausted; rotate replica incarnation") }
+    if s.seq >= std.u64.MAX - 2 { return .Err("or_set seq exhausted; rotate replica incarnation") }
     s.seq = s.seq + 1
     let minted = dot(s.replica, s.seq)
     let entry = OrEntry { value: value.clone(), replica: s.replica.clone(), seq: s.seq }
@@ -1606,7 +1813,13 @@ pub fn ORSet.try_add_many(mut s: ORSet, values: Vec<str>) -> Result<u64, str> {
     if values.len() > max_entries() || s.adds.len() > max_entries() - values.len() {
         return .Err("or_set state full")
     }
-    if values.len() > std.u64.MAX - s.seq {
+    // Every minted dot must stay at or below MAX-2.
+    let mintable = if s.seq <= std.u64.MAX - 2 {
+        (std.u64.MAX - 2) - s.seq
+    } else {
+        0
+    }
+    if values.len() > mintable {
         return .Err("or_set seq exhausted; rotate replica incarnation")
     }
     let fresh = Vec.new<OrEntry>()
@@ -1720,7 +1933,11 @@ pub fn ORSet.frontier(s: ORSet) -> Frontier {
 /// A frontier that over-claims acks is a caller bug: GC then prunes
 /// adds some member has not seen removed, exactly as in every CRDT.
 pub fn ORSet.gc(mut s: ORSet, frontier: Frontier) -> u64 {
-    if frontier.is_empty() { return 0 }
+    // A sentinel or hand-assembled frontier compacts nothing: the
+    // in-memory gate is as strict as the JSON/ack paths.
+    if frontier.is_empty() || !frontier_canonical_valid(frontier.entries) {
+        return 0
+    }
     let fresh = Vec.new<DotRange>()
     for d in s.removes {
         if frontier.dominates(d.replica, d.seq)
@@ -1747,14 +1964,23 @@ pub fn ORSet.gc_acknowledged(mut s: ORSet, acks: Vec<Frontier>) -> u64 {
 }
 
 pub fn ORSet.merge(mut s: ORSet, other: ORSet) {
-    if or_state_dominated(s.adds, s.removes, s.gc_ranges, other.adds, other.removes, other.gc_ranges) {
+    if !or_state_has_sentinel(s.adds, s.removes, s.gc_ranges)
+        && !or_state_has_sentinel(other.adds, other.removes, other.gc_ranges)
+        && or_state_dominated(s.adds, s.removes, s.gc_ranges, other.adds, other.removes, other.gc_ranges) {
         return
     }
-    s.gc_ranges = merge_ranges(s.gc_ranges, other.gc_ranges)
+    // Sentinel dots/ranges are dropped from both sides, never
+    // adopted: they would brick the named replica and spread.
+    let other_adds = sanitize_or_entries(other.adds)
+    let other_removes = sanitize_dots(other.removes)
+    let other_ranges = sanitize_ranges(other.gc_ranges)
+    s.adds = sanitize_or_entries(s.adds)
+    s.removes = sanitize_dots(s.removes)
+    s.gc_ranges = merge_ranges(sanitize_ranges(s.gc_ranges), other_ranges)
     // Adds covered by a compacted-tombstone range stay deleted even
     // when a stale pre-GC state reintroduces them.
-    let merged_adds = merge_or_entries_sorted(s.adds, other.adds)
-    let merged_removes = merge_dots_sorted(s.removes, other.removes)
+    let merged_adds = merge_or_entries_sorted(s.adds, other_adds)
+    let merged_removes = merge_dots_sorted(s.removes, other_removes)
     if s.gc_ranges.is_empty() {
         s.adds = merged_adds
         s.removes = merged_removes
@@ -1763,7 +1989,10 @@ pub fn ORSet.merge(mut s: ORSet, other: ORSet) {
         s.removes = prune_dots(merged_removes, s.gc_ranges)
     }
     // Never reuse a dot this replica already minted elsewhere.
-    s.seq = max_u64(s.seq, or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica))
+    // A sentinel stored seq is poison, not a floor: heal from the
+    // sanitized dots instead of retaining the brick.
+    let own_floor = or_own_seq_all(s.adds, s.removes, s.gc_ranges, s.replica)
+    s.seq = if is_sentinel_u64(s.seq) { own_floor } else { max_u64(s.seq, own_floor) }
 }
 
 pub fn ORSet.merged(s: ORSet, other: ORSet) -> ORSet {
@@ -1786,6 +2015,10 @@ pub fn ORSet.to_json(s: ORSet) -> str {
 
 pub fn ORSet.try_to_json(s: ORSet) -> Result<str, str> {
     if !is_valid_replica_id(s.replica) { return .Err("invalid replica id") }
+    if is_sentinel_u64(s.seq)
+        || or_state_has_sentinel(s.adds, s.removes, s.gc_ranges) {
+        return .Err("or_set seq exhausted; rotate replica incarnation")
+    }
     if s.adds.len() > max_entries() || s.removes.len() > max_entries()
         || !ranges_valid(s.gc_ranges) {
         return .Err("or_set state too large to round-trip")
@@ -1824,17 +2057,20 @@ pub fn ORSet.from_json(json: str) -> Result<ORSet, str> {
     let s = match parsed { .Ok(v) => v, .Err(_) => ORSet.new("invalid") }
     if s.version != 1 || s.kind != "or_set" { return .Err("unsupported or_set version or kind") }
     if !is_valid_replica_id(s.replica) { return .Err("or_set replica invalid") }
+    if is_sentinel_u64(s.seq) { return .Err("or_set seq exhausted") }
     if s.adds.len() > max_entries() || s.removes.len() > max_entries() {
         return .Err("or_set state too large")
     }
     if !ranges_valid(s.gc_ranges) { return .Err("or_set gc range invalid") }
     for e in s.adds {
-        if !is_valid_replica_id(e.replica) || e.seq == 0 || !valid_value(e.value) {
+        if !is_valid_replica_id(e.replica) || e.seq == 0
+            || is_sentinel_u64(e.seq) || !valid_value(e.value) {
             return .Err("or_set add dot/value invalid")
         }
     }
     for d in s.removes {
-        if !is_valid_replica_id(d.replica) || d.seq == 0 {
+        if !is_valid_replica_id(d.replica) || d.seq == 0
+            || is_sentinel_u64(d.seq) {
             return .Err("or_set remove dot invalid")
         }
     }
@@ -1892,8 +2128,15 @@ pub fn MVRegister.duplicate(r: MVRegister) -> MVRegister {
 
 pub fn MVRegister.with_replica(r: MVRegister, replica: str) -> MVRegister {
     let out = r.duplicate()
+    out.entries = sanitize_or_entries(out.entries)
+    out.removes = sanitize_dots(out.removes)
+    out.gc_ranges = sanitize_ranges(out.gc_ranges)
     let derived = or_own_seq_all(out.entries, out.removes, out.gc_ranges, replica)
-    out.seq = if replica == r.replica { max_u64(r.seq, derived) } else { derived }
+    out.seq = if replica == r.replica && !is_sentinel_u64(r.seq) {
+        max_u64(r.seq, derived)
+    } else {
+        derived
+    }
     out.replica = replica.clone()
     out
 }
@@ -1912,7 +2155,7 @@ pub fn MVRegister.try_set(mut r: MVRegister, value: str) -> Result<Dot, str> {
     if r.entries.len() >= max_entries() { return .Err("mv_register state full") }
     // Sequence invariant as in ORSet.try_add: r.seq already sits at
     // or above every dot this replica minted in this state.
-    if r.seq == std.u64.MAX { return .Err("mv_register seq exhausted; rotate replica incarnation") }
+    if r.seq >= std.u64.MAX - 2 { return .Err("mv_register seq exhausted; rotate replica incarnation") }
     let retiring = Vec.new<Dot>()
     for e in r.entries { retiring.push(dot(e.replica, e.seq)) }
     r.removes = prune_dots(merge_dots_sorted(r.removes, retiring), r.gc_ranges)
@@ -1962,7 +2205,9 @@ pub fn MVRegister.frontier(r: MVRegister) -> Frontier {
 
 /// Frontier-gated tombstone compaction; see ORSet.gc.
 pub fn MVRegister.gc(mut r: MVRegister, frontier: Frontier) -> u64 {
-    if frontier.is_empty() { return 0 }
+    if frontier.is_empty() || !frontier_canonical_valid(frontier.entries) {
+        return 0
+    }
     let fresh = Vec.new<DotRange>()
     for d in r.removes {
         if frontier.dominates(d.replica, d.seq)
@@ -1987,12 +2232,19 @@ pub fn MVRegister.gc_acknowledged(mut r: MVRegister, acks: Vec<Frontier>) -> u64
 }
 
 pub fn MVRegister.merge(mut r: MVRegister, other: MVRegister) {
-    if or_state_dominated(r.entries, r.removes, r.gc_ranges, other.entries, other.removes, other.gc_ranges) {
+    if !or_state_has_sentinel(r.entries, r.removes, r.gc_ranges)
+        && !or_state_has_sentinel(other.entries, other.removes, other.gc_ranges)
+        && or_state_dominated(r.entries, r.removes, r.gc_ranges, other.entries, other.removes, other.gc_ranges) {
         return
     }
-    r.gc_ranges = merge_ranges(r.gc_ranges, other.gc_ranges)
-    let merged_entries = merge_or_entries_sorted(r.entries, other.entries)
-    let merged_removes = merge_dots_sorted(r.removes, other.removes)
+    let other_entries = sanitize_or_entries(other.entries)
+    let other_removes = sanitize_dots(other.removes)
+    let other_ranges = sanitize_ranges(other.gc_ranges)
+    r.entries = sanitize_or_entries(r.entries)
+    r.removes = sanitize_dots(r.removes)
+    r.gc_ranges = merge_ranges(sanitize_ranges(r.gc_ranges), other_ranges)
+    let merged_entries = merge_or_entries_sorted(r.entries, other_entries)
+    let merged_removes = merge_dots_sorted(r.removes, other_removes)
     if r.gc_ranges.is_empty() {
         r.entries = merged_entries
         r.removes = merged_removes
@@ -2000,7 +2252,8 @@ pub fn MVRegister.merge(mut r: MVRegister, other: MVRegister) {
         r.entries = prune_or_entries(merged_entries, r.gc_ranges)
         r.removes = prune_dots(merged_removes, r.gc_ranges)
     }
-    r.seq = max_u64(r.seq, or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica))
+    let own_floor = or_own_seq_all(r.entries, r.removes, r.gc_ranges, r.replica)
+    r.seq = if is_sentinel_u64(r.seq) { own_floor } else { max_u64(r.seq, own_floor) }
 }
 
 pub fn MVRegister.merged(r: MVRegister, other: MVRegister) -> MVRegister {
@@ -2023,6 +2276,10 @@ pub fn MVRegister.to_json(r: MVRegister) -> str {
 
 pub fn MVRegister.try_to_json(r: MVRegister) -> Result<str, str> {
     if !is_valid_replica_id(r.replica) { return .Err("invalid replica id") }
+    if is_sentinel_u64(r.seq)
+        || or_state_has_sentinel(r.entries, r.removes, r.gc_ranges) {
+        return .Err("mv_register seq exhausted; rotate replica incarnation")
+    }
     if r.entries.len() > max_entries() || r.removes.len() > max_entries()
         || !ranges_valid(r.gc_ranges) {
         return .Err("mv_register state too large to round-trip")
@@ -2057,17 +2314,20 @@ pub fn MVRegister.from_json(json: str) -> Result<MVRegister, str> {
     let r = match parsed { .Ok(v) => v, .Err(_) => MVRegister.new("invalid") }
     if r.version != 1 || r.kind != "mv_register" { return .Err("unsupported mv_register version or kind") }
     if !is_valid_replica_id(r.replica) { return .Err("mv_register replica invalid") }
+    if is_sentinel_u64(r.seq) { return .Err("mv_register seq exhausted") }
     if r.entries.len() > max_entries() || r.removes.len() > max_entries() {
         return .Err("mv_register state too large")
     }
     if !ranges_valid(r.gc_ranges) { return .Err("mv_register gc range invalid") }
     for e in r.entries {
-        if !is_valid_replica_id(e.replica) || e.seq == 0 || !valid_value(e.value) {
+        if !is_valid_replica_id(e.replica) || e.seq == 0
+            || is_sentinel_u64(e.seq) || !valid_value(e.value) {
             return .Err("mv_register entry dot/value invalid")
         }
     }
     for d in r.removes {
-        if !is_valid_replica_id(d.replica) || d.seq == 0 {
+        if !is_valid_replica_id(d.replica) || d.seq == 0
+            || is_sentinel_u64(d.seq) {
             return .Err("mv_register remove dot invalid")
         }
     }
@@ -2167,6 +2427,7 @@ fn normalize_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
     })
     let out = Vec.new<RgaNode>()
     for n in sorted {
+        if is_sentinel_u64(n.seq) || is_sentinel_u64(n.parent_seq) { continue }
         if out.len() > 0 && out[out.len() - 1].replica == n.replica && out[out.len() - 1].seq == n.seq {
             if n.deleted { out[out.len() - 1].deleted = true }
             continue
@@ -2243,6 +2504,43 @@ fn rga_seq_floor(t: RgaText) -> u64 {
     top
 }
 
+/// Floor backed by actual nodes/ranges, excluding the bare stored
+/// clock: a crafted state whose seq sits at the top of the range
+/// with no node behind it must not raise a fresh fork's floor.
+fn rga_node_floor(t: RgaText) -> u64 {
+    let top = rga_max_seq(t.nodes)
+    for r in t.gc_ranges { top = max_u64(top, r.hi) }
+    top
+}
+
+fn rga_nodes_have_sentinel(nodes: Vec<RgaNode>) -> bool {
+    for n in nodes {
+        if is_sentinel_u64(n.seq) || is_sentinel_u64(n.parent_seq) {
+            return true
+        }
+    }
+    false
+}
+
+fn rga_state_has_sentinel(t: RgaText) -> bool {
+    is_sentinel_u64(t.seq) || rga_nodes_have_sentinel(t.nodes)
+        || ranges_has_sentinel(t.gc_ranges)
+}
+
+/// Drop sentinel nodes (seq or parent_seq), keeping canonical
+/// order: merge and fork apply this to both sides so a crafted
+/// node can neither brick inserts nor spread.
+fn sanitize_rga_nodes(nodes: Vec<RgaNode>) -> Vec<RgaNode> {
+    if !rga_nodes_have_sentinel(nodes) { return copy_rga_nodes(nodes) }
+    let out = Vec.new<RgaNode>()
+    for n in nodes {
+        if !is_sentinel_u64(n.seq) && !is_sentinel_u64(n.parent_seq) {
+            out.push(clone_rga_node(n))
+        }
+    }
+    out
+}
+
 pub fn RgaText.duplicate(t: RgaText) -> RgaText {
     RgaText {
         version: 1,
@@ -2269,13 +2567,19 @@ fn rga_own_floor(t: RgaText, replica: str) -> u64 {
 /// The seq this incarnation mints from: normally the Lamport
 /// floor (t.seq may sit above it after a delta), except a fresh
 /// incarnation rotated out of exhaustion, whose seq restarted at
-/// its own floor while MAX-seq nodes remain in state. Merge and
-/// GC must preserve that restart instead of re-bricking it by
+/// its own floor while sentinel-seq nodes remain in state. Merge
+/// and GC must preserve that restart instead of re-bricking it by
 /// recomputing the global floor.
 fn rga_effective_seq(t: RgaText) -> u64 {
     let global_floor = rga_seq_floor(t)
-    if global_floor == std.u64.MAX && t.seq < std.u64.MAX {
+    if global_floor >= std.u64.MAX - 2 && t.seq < global_floor {
+        // Rotated incarnation: its stored seq restarted below a
+        // top-of-range floor. Preserve the restart (own dots
+        // still bound it) instead of re-bricking on every call.
         max_u64(t.seq, rga_own_floor(t, t.replica))
+    } else if is_sentinel_u64(t.seq) {
+        // A sentinel stored clock is poison, not a floor.
+        rga_node_floor(t)
     } else {
         max_u64(t.seq, global_floor)
     }
@@ -2283,21 +2587,29 @@ fn rga_effective_seq(t: RgaText) -> u64 {
 
 pub fn RgaText.with_replica(t: RgaText, replica: str) -> RgaText {
     let out = t.duplicate()
+    out.nodes = sanitize_rga_nodes(out.nodes)
+    out.gc_ranges = sanitize_ranges(out.gc_ranges)
     out.replica = replica.clone()
-    let floor = rga_seq_floor(out)
     // Rotating to a fresh replica incarnation must recover from
-    // Lamport exhaustion: when the floor is u64::MAX (a crafted
-    // or genuinely exhausted clock merged in), keeping it would
-    // brick every future insert under any replica id, unlike
-    // OR-Set/MV-Register where a fork recovers. The fresh writer
-    // restarts from its own floor -- its dots stay unique, and
-    // convergence stays deterministic; only insert positioning
-    // against MAX-seq siblings degrades. Forking to the same
-    // replica keeps the exhausted floor (its dots are spent).
-    out.seq = if floor == std.u64.MAX && replica != t.replica {
-        rga_own_floor(out, replica)
+    // Lamport exhaustion: keeping a sentinel (or bare top-of-range
+    // stored) clock would brick every future insert under any
+    // replica id, unlike OR-Set/MV-Register where a fork recovers.
+    // The fresh writer restarts from the floor backed by actual
+    // nodes/ranges -- its dots stay unique, and convergence stays
+    // deterministic; only insert positioning against top-of-range
+    // siblings degrades. Forking to the same replica keeps the
+    // effective floor (its dots are spent).
+    out.seq = if replica != t.replica {
+        let backed = rga_node_floor(out)
+        if backed >= std.u64.MAX - 2 {
+            // Exhausted floor: restart from the fresh writer's
+            // own floor so rotation actually recovers minting.
+            rga_own_floor(out, replica)
+        } else {
+            max_u64(backed, rga_own_floor(out, replica))
+        }
     } else {
-        floor
+        rga_effective_seq(out)
     }
     out
 }
@@ -2480,6 +2792,10 @@ pub fn RgaText.text(t: RgaText) -> str {
     for idx in rga_ordered_indices(nodes) {
         if !nodes[idx].deleted { bytes.push_str(nodes[idx].value) }
     }
+    // Node values enter only as single scalars (insert iterates
+    // chars, from_json requires single_scalar), so the buffer is
+    // valid UTF-8 by construction; the Err arm is unreachable and
+    // fails closed to empty text rather than emitting bad bytes.
     let parsed = try bytes.to_str()
     match parsed { .Ok(v) => v, .Err(_) => "" }
 }
@@ -2572,7 +2888,9 @@ pub fn RgaText.gc(mut t: RgaText, frontier: Frontier) -> u64 {
     // Fail closed cheaply: an empty frontier, or one dominating
     // no deleted node, compacts nothing -- do not clone/prune the
     // whole text and index every parent to prove it.
-    if frontier.is_empty() { return 0 }
+    if frontier.is_empty() || !frontier_canonical_valid(frontier.entries) {
+        return 0
+    }
     let any_candidate = false
     for n in t.nodes {
         if n.deleted && frontier.dominates(n.replica, n.seq)
@@ -2657,7 +2975,13 @@ pub fn RgaText.try_insert(mut t: RgaText, index: u64, text: str) -> Result<u64, 
         return .Err("rga_text state full")
     }
     let floor = rga_effective_seq(t)
-    if char_count > std.u64.MAX - floor {
+    // Every minted node seq must stay at or below MAX-2.
+    let mintable = if floor <= std.u64.MAX - 2 {
+        (std.u64.MAX - 2) - floor
+    } else {
+        0
+    }
+    if char_count > mintable {
         return .Err("rga_text seq exhausted; rotate replica incarnation")
     }
     let parent = if index == 0 { root_dot() } else { dot(visible[index - 1].replica, visible[index - 1].seq) }
@@ -2758,18 +3082,35 @@ fn rga_state_dominated(t: RgaText, other: RgaText) -> bool {
 }
 
 pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
-    // A bare u64::MAX Lamport clock with no node/range behind it
-    // (crafted state) must not poison this replica's inserts:
-    // adopt the peer clock only below exhaustion; a genuine
-    // MAX-seq node or range still raises the floor through
-    // rga_seq_floor, and rotating replica recovers (with_replica).
-    let peer_seq = if other.seq == std.u64.MAX { t.seq } else { other.seq }
+    // Sentinel nodes/ranges are dropped from both sides, never
+    // adopted. A bare top-of-range Lamport clock with no
+    // node/range behind it (crafted state) must not poison this
+    // replica's inserts either: adopt the peer clock only when
+    // it is below the sentinel band, or backed by an actual
+    // node/range at that height (genuine exhaustion, from which
+    // rotating replica recovers -- with_replica).
+    let other_nodes = sanitize_rga_nodes(other.nodes)
+    let other_ranges = sanitize_ranges(other.gc_ranges)
+    let peer_backed = max_u64(rga_max_seq(other_nodes),
+        ranges_max_for(other_ranges, other.replica))
+    let peer_range_floor = {
+        let top: u64 = 0
+        for r in other_ranges { top = max_u64(top, r.hi) }
+        top
+    }
+    let peer_floor = max_u64(peer_backed, peer_range_floor)
+    let peer_seq = if is_sentinel_u64(other.seq)
+        || (other.seq >= std.u64.MAX - 2 && peer_floor < other.seq) {
+        rga_effective_seq(t)
+    } else {
+        other.seq
+    }
     // A fresh incarnation already rotated out of exhaustion
-    // keeps its restart across merges; a replica that only now
-    // merges a MAX floor becomes exhausted until it rotates
-    // explicitly, so insert-position degradation is opt-in.
-    let was_rotated = rga_seq_floor(t) == std.u64.MAX && t.seq < std.u64.MAX
-    if rga_state_dominated(t, other) {
+    // keeps its restart across merges.
+    let was_rotated = rga_seq_floor(t) >= std.u64.MAX - 2
+        && t.seq < rga_seq_floor(t)
+    if !rga_state_has_sentinel(t) && !rga_state_has_sentinel(other)
+        && rga_state_dominated(t, other) {
         t.seq = if was_rotated {
             rga_effective_seq(t)
         } else {
@@ -2777,13 +3118,16 @@ pub fn RgaText.merge(mut t: RgaText, other: RgaText) {
         }
         return
     }
-    t.gc_ranges = merge_ranges(t.gc_ranges, other.gc_ranges)
+    t.nodes = sanitize_rga_nodes(t.nodes)
+    t.gc_ranges = merge_ranges(sanitize_ranges(t.gc_ranges), other_ranges)
     // Nodes covered by a compacted range stay deleted even when a
     // stale pre-GC (or pre-delete) state reintroduces them.
-    let merged_nodes = merge_rga_nodes_sorted(t.nodes, other.nodes)
+    let merged_nodes = merge_rga_nodes_sorted(t.nodes, other_nodes)
     t.nodes = if t.gc_ranges.is_empty() { merged_nodes } else { prune_rga_nodes(merged_nodes, t.gc_ranges) }
     t.seq = if was_rotated {
         rga_effective_seq(t)
+    } else if is_sentinel_u64(t.seq) {
+        max_u64(peer_seq, rga_node_floor(t))
     } else {
         max_u64(peer_seq, rga_seq_floor(t))
     }
@@ -2836,7 +3180,7 @@ pub fn RgaText.to_json(t: RgaText) -> str {
 
 pub fn RgaText.try_to_json(t: RgaText) -> Result<str, str> {
     if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
-    if t.seq == std.u64.MAX {
+    if is_sentinel_u64(t.seq) || rga_nodes_have_sentinel(t.nodes) {
         return .Err("rga_text seq exhausted; rotate replica incarnation")
     }
     if t.nodes.len() > max_entries() || !ranges_valid(t.gc_ranges) {
@@ -2889,14 +3233,15 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
     let t = match parsed { .Ok(v) => v, .Err(_) => RgaText.new("invalid") }
     if t.version != 1 || t.kind != "rga_text" { return .Err("unsupported rga_text version or kind") }
     if !is_valid_replica_id(t.replica) { return .Err("rga_text replica invalid") }
-    // u64::MAX is the Lamport exhaustion sentinel, as with the
-    // LWW timestamp: a crafted seq at MAX would brick every
-    // insert on any replica merging this state.
-    if t.seq == std.u64.MAX { return .Err("rga_text seq exhausted") }
+    // Sentinel values are the Lamport exhaustion poison, as with
+    // the LWW timestamp: a crafted seq/node/parent at MAX-1/MAX
+    // would brick every insert on any replica merging this state.
+    if is_sentinel_u64(t.seq) { return .Err("rga_text seq exhausted") }
     if t.nodes.len() > max_entries() { return .Err("rga_text state too large") }
     if !ranges_valid(t.gc_ranges) { return .Err("rga_text gc range invalid") }
     for n in t.nodes {
-        if !is_valid_replica_id(n.replica) || n.seq == 0 {
+        if !is_valid_replica_id(n.replica) || n.seq == 0
+            || is_sentinel_u64(n.seq) || is_sentinel_u64(n.parent_seq) {
             return .Err("rga_text node dot invalid")
         }
         if !single_scalar(n.value) {
@@ -2912,7 +3257,8 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
     t.gc_ranges = normalize_ranges(t.gc_ranges)
     t.nodes = prune_rga_nodes(normalize_rga_nodes(t.nodes), t.gc_ranges)
     // Heal seq to the Lamport floor, preserving a rotated
-    // incarnation's restart below a MAX floor (rga_effective_seq).
+    // incarnation's restart below a sentinel floor
+    // (rga_effective_seq).
     t.seq = rga_effective_seq(t)
     .Ok(t)
 }
@@ -3058,12 +3404,13 @@ fn dots_not_in(dots: Vec<Dot>, peer: Vec<Dot>, peer_ranges: Vec<DotRange>) -> Ve
 
 /// Slots the peer has not acked. The frontier entry for a replica
 /// is the slot value the peer acked applying.
-pub fn GCounter.delta_since(c: GCounter, frontier: Frontier) -> GCounter {
-    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since(c.counts, frontier) }
+pub fn GCounter.delta_since(c: GCounter, frontier_in: Frontier) -> GCounter {
+    let frontier = frontier_or_empty(frontier_in)
+    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since(sanitize_counts(c.counts), frontier) }
 }
 
 pub fn GCounter.delta_since_state(c: GCounter, peer: GCounter) -> GCounter {
-    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since_state(c.counts, peer.counts) }
+    GCounter { version: 1, kind: "g_counter", replica: c.replica.clone(), counts: counts_delta_since_state(sanitize_counts(c.counts), sanitize_counts(peer.counts)) }
 }
 
 pub fn GCounter.apply_delta(mut c: GCounter, delta: GCounter) { c.merge(delta) }
@@ -3076,13 +3423,14 @@ pub fn GCounter.apply_delta(mut c: GCounter, delta: GCounter) { c.merge(delta) }
 /// tombstones, the half the frontier cannot prove rides whole;
 /// slots are per-replica, so this stays O(replicas). Use
 /// delta_since_state for the exact two-sided difference.
-pub fn PNCounter.delta_since(c: PNCounter, frontier: Frontier) -> PNCounter {
+pub fn PNCounter.delta_since(c: PNCounter, frontier_in: Frontier) -> PNCounter {
+    let frontier = frontier_or_empty(frontier_in)
     PNCounter {
         version: 1,
         kind: "pn_counter",
         replica: c.replica.clone(),
-        positive: counts_delta_since(c.positive, frontier),
-        negative: copy_counts(c.negative),
+        positive: counts_delta_since(sanitize_counts(c.positive), frontier),
+        negative: sanitize_counts(c.negative),
     }
 }
 
@@ -3091,8 +3439,8 @@ pub fn PNCounter.delta_since_state(c: PNCounter, peer: PNCounter) -> PNCounter {
         version: 1,
         kind: "pn_counter",
         replica: c.replica.clone(),
-        positive: counts_delta_since_state(c.positive, peer.positive),
-        negative: counts_delta_since_state(c.negative, peer.negative),
+        positive: counts_delta_since_state(sanitize_counts(c.positive), sanitize_counts(peer.positive)),
+        negative: counts_delta_since_state(sanitize_counts(c.negative), sanitize_counts(peer.negative)),
     }
 }
 
@@ -3102,7 +3450,8 @@ pub fn PNCounter.apply_delta(mut c: PNCounter, delta: PNCounter) { c.merge(delta
 /// timestamp from this writer. Equality still ships: the peer may
 /// hold the losing value of a same-timestamp tie, and only the
 /// write itself settles it.
-pub fn LWWRegister.delta_since(r: LWWRegister, frontier: Frontier) -> LWWRegister {
+pub fn LWWRegister.delta_since(r: LWWRegister, frontier_in: Frontier) -> LWWRegister {
+    let frontier = frontier_or_empty(frontier_in)
     if r.is_set() && r.timestamp >= frontier.get(r.writer) {
         return r.duplicate()
     }
@@ -3121,54 +3470,58 @@ pub fn LWWRegister.apply_delta(mut r: LWWRegister, delta: LWWRegister) { r.merge
 
 /// Adds above the ack frontier, plus every live tombstone and GC
 /// range (see the section note for why tombstones ride in full).
-pub fn ORSet.delta_since(s: ORSet, frontier: Frontier) -> ORSet {
+pub fn ORSet.delta_since(s: ORSet, frontier_in: Frontier) -> ORSet {
+    let frontier = frontier_or_empty(frontier_in)
     ORSet {
         version: 1,
         kind: "or_set",
         replica: s.replica.clone(),
-        seq: s.seq,
-        adds: or_delta_entries(s.adds, frontier),
-        removes: copy_dots(s.removes),
-        gc_ranges: copy_ranges(s.gc_ranges),
+        seq: if is_sentinel_u64(s.seq) { 0 } else { s.seq },
+        adds: or_delta_entries(sanitize_or_entries(s.adds), frontier),
+        removes: sanitize_dots(s.removes),
+        gc_ranges: sanitize_ranges(s.gc_ranges),
     }
 }
 
 /// Exact difference: adds, tombstones, and ranges the peer lacks.
 pub fn ORSet.delta_since_state(s: ORSet, peer: ORSet) -> ORSet {
+    let peer_ranges = sanitize_ranges(peer.gc_ranges)
     ORSet {
         version: 1,
         kind: "or_set",
         replica: s.replica.clone(),
-        seq: s.seq,
-        adds: or_delta_entries_state(s.adds, peer.adds, peer.gc_ranges),
-        removes: dots_not_in(s.removes, peer.removes, peer.gc_ranges),
-        gc_ranges: ranges_not_in(s.gc_ranges, peer.gc_ranges),
+        seq: if is_sentinel_u64(s.seq) { 0 } else { s.seq },
+        adds: or_delta_entries_state(sanitize_or_entries(s.adds), sanitize_or_entries(peer.adds), peer_ranges),
+        removes: dots_not_in(sanitize_dots(s.removes), sanitize_dots(peer.removes), peer_ranges),
+        gc_ranges: ranges_not_in(sanitize_ranges(s.gc_ranges), peer_ranges),
     }
 }
 
 pub fn ORSet.apply_delta(mut s: ORSet, delta: ORSet) { s.merge(delta) }
 
-pub fn MVRegister.delta_since(r: MVRegister, frontier: Frontier) -> MVRegister {
+pub fn MVRegister.delta_since(r: MVRegister, frontier_in: Frontier) -> MVRegister {
+    let frontier = frontier_or_empty(frontier_in)
     MVRegister {
         version: 1,
         kind: "mv_register",
         replica: r.replica.clone(),
-        seq: r.seq,
-        entries: or_delta_entries(r.entries, frontier),
-        removes: copy_dots(r.removes),
-        gc_ranges: copy_ranges(r.gc_ranges),
+        seq: if is_sentinel_u64(r.seq) { 0 } else { r.seq },
+        entries: or_delta_entries(sanitize_or_entries(r.entries), frontier),
+        removes: sanitize_dots(r.removes),
+        gc_ranges: sanitize_ranges(r.gc_ranges),
     }
 }
 
 pub fn MVRegister.delta_since_state(r: MVRegister, peer: MVRegister) -> MVRegister {
+    let peer_ranges = sanitize_ranges(peer.gc_ranges)
     MVRegister {
         version: 1,
         kind: "mv_register",
         replica: r.replica.clone(),
-        seq: r.seq,
-        entries: or_delta_entries_state(r.entries, peer.entries, peer.gc_ranges),
-        removes: dots_not_in(r.removes, peer.removes, peer.gc_ranges),
-        gc_ranges: ranges_not_in(r.gc_ranges, peer.gc_ranges),
+        seq: if is_sentinel_u64(r.seq) { 0 } else { r.seq },
+        entries: or_delta_entries_state(sanitize_or_entries(r.entries), sanitize_or_entries(peer.entries), peer_ranges),
+        removes: dots_not_in(sanitize_dots(r.removes), sanitize_dots(peer.removes), peer_ranges),
+        gc_ranges: ranges_not_in(sanitize_ranges(r.gc_ranges), peer_ranges),
     }
 }
 
@@ -3179,9 +3532,10 @@ pub fn MVRegister.apply_delta(mut r: MVRegister, delta: MVRegister) { r.merge(de
 /// prove the peer saw it. Note RGA seq is a Lamport clock with
 /// gaps; the frontier asserts the peer applied every node of that
 /// replica at or below the acked seq.
-pub fn RgaText.delta_since(t: RgaText, frontier: Frontier) -> RgaText {
+pub fn RgaText.delta_since(t: RgaText, frontier_in: Frontier) -> RgaText {
+    let frontier = frontier_or_empty(frontier_in)
     let nodes = Vec.new<RgaNode>()
-    for n in t.nodes {
+    for n in sanitize_rga_nodes(t.nodes) {
         if n.seq > frontier.get(n.replica) || n.deleted {
             nodes.push(clone_rga_node(n))
         }
@@ -3190,9 +3544,9 @@ pub fn RgaText.delta_since(t: RgaText, frontier: Frontier) -> RgaText {
         version: 1,
         kind: "rga_text",
         replica: t.replica.clone(),
-        seq: t.seq,
+        seq: if is_sentinel_u64(t.seq) { 0 } else { t.seq },
         nodes: nodes,
-        gc_ranges: copy_ranges(t.gc_ranges),
+        gc_ranges: sanitize_ranges(t.gc_ranges),
     }
 }
 
@@ -3201,13 +3555,14 @@ pub fn RgaText.delta_since(t: RgaText, frontier: Frontier) -> RgaText {
 /// same-dot tie-break against the peer's copy. Nodes the peer has
 /// GC-compacted into a covering range are omitted.
 pub fn RgaText.delta_since_state(t: RgaText, peer: RgaText) -> RgaText {
+    let peer_ranges = sanitize_ranges(peer.gc_ranges)
     let held = std.Map.new<str, RgaNode>()
-    for n in peer.nodes {
+    for n in sanitize_rga_nodes(peer.nodes) {
         held.insert(dot_key(n.replica, n.seq), clone_rga_node(n))
     }
     let nodes = Vec.new<RgaNode>()
-    for n in t.nodes {
-        if ranges_cover(peer.gc_ranges, n.replica, n.seq) { continue }
+    for n in sanitize_rga_nodes(t.nodes) {
+        if ranges_cover(peer_ranges, n.replica, n.seq) { continue }
         let theirs = held.lookup(dot_key(n.replica, n.seq))
         if theirs is .None {
             nodes.push(clone_rga_node(n))
@@ -3225,9 +3580,9 @@ pub fn RgaText.delta_since_state(t: RgaText, peer: RgaText) -> RgaText {
         version: 1,
         kind: "rga_text",
         replica: t.replica.clone(),
-        seq: t.seq,
+        seq: if is_sentinel_u64(t.seq) { 0 } else { t.seq },
         nodes: nodes,
-        gc_ranges: ranges_not_in(t.gc_ranges, peer.gc_ranges),
+        gc_ranges: ranges_not_in(sanitize_ranges(t.gc_ranges), peer_ranges),
     }
 }
 
@@ -3278,9 +3633,10 @@ pub fn RgaText.apply_delta(mut t: RgaText, delta: RgaText) { t.merge(delta) }
 //   lease, so a partitioned writer that missed a membership change
 //   is refused instead of minting dots under a dead view.
 // * adopt() takes a strictly newer epoch wholesale and rejects
-//   stale or equal epochs, an exhausted (u64::MAX) epoch --
-//   adopting it would brick the view, since no join/leave/prune
-//   could ever bump past it -- and views failing the same
+//   stale or equal epochs, a sentinel (MAX-1/MAX) epoch or
+//   ack_round -- adopting one would brick the view, since no
+//   join/leave/prune could ever bump past it -- and views
+//   failing the same
 //   validation from_json applies. The adopted clock never moves
 //   backwards either: last_now keeps the maximum of both views.
 //   That is view transfer, not consensus:
@@ -3338,9 +3694,12 @@ pub fn Membership.new() -> Membership {
 }
 
 /// Start a view at a known epoch (e.g. restored from config).
-/// Epoch 0 is reserved as "no view" and rejected.
+/// Epoch 0 is reserved as "no view" and sentinel epochs are
+/// rejected: a view starting at MAX-1/MAX could never bump its
+/// epoch, so no member could ever join, leave, or be pruned.
 pub fn Membership.try_new(epoch: u64) -> Result<Membership, str> {
     if epoch == 0 { return .Err("membership epoch must be at least 1") }
+    if is_sentinel_u64(epoch) { return .Err("membership epoch exhausted") }
     .Ok(Membership { version: 1, kind: "membership", epoch: epoch, ack_round: 0, last_now: .None, members: Vec.new<Member>() })
 }
 
@@ -3358,6 +3717,12 @@ pub fn Membership.last_now(m: Membership) -> u64 {
 /// time inside one view is monotonic even if the caller's clock
 /// regresses.
 pub fn Membership.observe_time(mut m: Membership, now: u64) -> u64 {
+    // A sentinel clock reading is not a time, it is poison: it
+    // is ignored (never latched), so one bogus far-future call
+    // cannot freeze the view at MAX-1/MAX and brick every lease,
+    // join, and ack from then on. The effective now stays at the
+    // last honest observation.
+    if is_sentinel_u64(now) { return m.last_now() }
     let effective = max_u64(now, m.last_now())
     if effective > 0 { m.last_now = .Some(effective) }
     effective
@@ -3431,12 +3796,18 @@ fn membership_json_estimate(m: Membership) -> u64 {
 
 fn lease_expiry(now: u64, ttl: u64) -> Result<u64, str> {
     if ttl == 0 { return .Err("lease ttl must be positive") }
-    if ttl > std.u64.MAX - now { return .Err("lease expiry overflow") }
+    // The expiry itself must stay below the sentinel band: a
+    // lease expiring at MAX-1/MAX is live effectively forever
+    // and could never round-trip through from_json.
+    if is_sentinel_u64(now) || ttl > (std.u64.MAX - 2) - now {
+        return .Err("lease expiry overflow")
+    }
     .Ok(now + ttl)
 }
 
 fn bump_epoch(mut m: Membership) -> bool {
-    if m.epoch == std.u64.MAX { return false }
+    // Never bump into the sentinel band.
+    if m.epoch >= std.u64.MAX - 2 { return false }
     m.epoch = m.epoch + 1
     true
 }
@@ -3466,7 +3837,7 @@ pub fn Membership.join(mut m: Membership, replica: str, now: u64, ttl: u64) -> R
         }
         // Every rejection is decided before latching: a rejected
         // far-future join must not freeze the view clock.
-        if m.epoch == std.u64.MAX { return .Err("membership epoch exhausted") }
+        if m.epoch >= std.u64.MAX - 2 { return .Err("membership epoch exhausted") }
         let _ = m.observe_time(effective)
         m.members[idx].lease_expires_at = expires
         m.members[idx].ack = Frontier.new()
@@ -3475,7 +3846,7 @@ pub fn Membership.join(mut m: Membership, replica: str, now: u64, ttl: u64) -> R
         return .Ok(expires)
     }
     if m.members.len() >= max_members() { return .Err("membership full") }
-    if m.epoch == std.u64.MAX { return .Err("membership epoch exhausted") }
+    if m.epoch >= std.u64.MAX - 2 { return .Err("membership epoch exhausted") }
     let _ = m.observe_time(effective)
     let member = Member {
         replica: replica.clone(),
@@ -3498,7 +3869,7 @@ pub fn Membership.join(mut m: Membership, replica: str, now: u64, ttl: u64) -> R
 pub fn Membership.leave(mut m: Membership, replica: str) -> bool {
     let idx = member_index(m, replica)
     if idx >= m.members.len() { return false }
-    if m.epoch == std.u64.MAX { return false }
+    if m.epoch >= std.u64.MAX - 2 { return false }
     let next = Vec.new<Member>()
     let i: u64 = 0
     loop {
@@ -3590,7 +3961,7 @@ pub fn Membership.validate_fence(mut m: Membership, replica: str, epoch: u64, no
 /// from earlier rounds stop counting toward stable_frontier until
 /// each live member acks again in this round. Returns the round.
 pub fn Membership.begin_ack_round(mut m: Membership) -> Result<u64, str> {
-    if m.ack_round == std.u64.MAX { return .Err("ack round exhausted") }
+    if m.ack_round >= std.u64.MAX - 2 { return .Err("ack round exhausted") }
     m.ack_round = m.ack_round + 1
     .Ok(m.ack_round)
 }
@@ -3616,7 +3987,9 @@ pub fn Membership.ack_in_round(mut m: Membership, replica: str, frontier: Fronti
     // max_entries (or same-round acks merging past it) would make
     // the whole view's JSON reject on from_json. Malformed acks
     // are rejected before latching, as in join/renew.
-    if !frontier_entries_valid(frontier.entries) { return false }
+    // Canonical form required, as at the gc gate: a sentinel or
+    // hand-assembled duplicate-entry ack records nothing.
+    if !frontier_canonical_valid(frontier.entries) { return false }
     let merged_ack = if m.members[idx].ack_round == round {
         m.members[idx].ack.merged(frontier)
     } else {
@@ -3674,7 +4047,7 @@ pub fn Membership.prune_expired(mut m: Membership, now: u64) -> u64 {
         }
     }
     if pruned == 0 { return 0 }
-    if m.epoch == std.u64.MAX { return 0 }
+    if m.epoch >= std.u64.MAX - 2 { return 0 }
     let _ = m.observe_time(effective)
     m.members = kept
     let _ = bump_epoch(mut m)
@@ -3687,14 +4060,21 @@ pub fn Membership.prune_expired(mut m: Membership, now: u64) -> u64 {
 /// members sorted by replica, or None when invalid.
 fn membership_members_valid(m: Membership) -> Option<Vec<Member>> {
     if m.epoch == 0 || m.members.len() > max_members() { return .None }
-    // A latched clock at u64::MAX is a bricked view: no lease can
-    // be live at MAX and no join can compute an expiry past it.
-    // Crafted JSON / an adopted view carrying it is rejected, as
-    // with an exhausted epoch in adopt.
-    if m.last_now() == std.u64.MAX { return .None }
+    // Sentinel epoch/ack_round/last_now is a bricked view: no
+    // join/leave/prune can bump past it, no new ack round can
+    // begin, and no lease can be live at a sentinel clock.
+    // Crafted JSON / an adopted view carrying any of them is
+    // rejected, so restore and adopt cannot import the brick
+    // that try_new and observe_time already refuse to create.
+    if is_sentinel_u64(m.epoch) || is_sentinel_u64(m.ack_round)
+        || is_sentinel_u64(m.last_now()) {
+        return .None
+    }
     for member in m.members {
         if !is_valid_replica_id(member.replica)
             || member.lease_expires_at == 0
+            || is_sentinel_u64(member.lease_expires_at)
+            || is_sentinel_u64(member.ack_round)
             || member.ack_round > m.ack_round
             || !frontier_entries_valid(member.ack.entries) {
             return .None
@@ -3718,12 +4098,13 @@ fn membership_members_valid(m: Membership) -> Option<Vec<Member>> {
     .Some(sorted)
 }
 
-/// Take a strictly newer view wholesale. Stale or equal epochs, an
-/// exhausted u64::MAX epoch, and structurally invalid views are
+/// Take a strictly newer view wholesale. Stale or equal epochs, a
+/// sentinel epoch/ack_round, and structurally invalid views are
 /// rejected (false, nothing changes): view transfer, not
 /// consensus. The clock latch never regresses across adoption.
 pub fn Membership.adopt(mut m: Membership, other: Membership) -> bool {
-    if other.epoch <= m.epoch || other.epoch == std.u64.MAX { return false }
+    if other.epoch <= m.epoch || is_sentinel_u64(other.epoch)
+        || is_sentinel_u64(other.ack_round) { return false }
     // A view whose ack frontiers could never round-trip as JSON
     // is refused before cloning/sorting it into this view.
     if estimate_too_large(membership_json_estimate(other)) { return false }
@@ -3772,7 +4153,8 @@ pub fn Membership.try_to_json(m: Membership) -> Result<str, str> {
     // (members sorted, ack entries canonical) instead of
     // cloning and re-sorting the whole view to check it.
     if m.epoch == 0 || m.members.len() > max_members()
-        || m.last_now() == std.u64.MAX {
+        || is_sentinel_u64(m.epoch) || is_sentinel_u64(m.ack_round)
+        || is_sentinel_u64(m.last_now()) {
         return .Err("membership member or ack invalid")
     }
     let i: u64 = 0
@@ -3781,6 +4163,8 @@ pub fn Membership.try_to_json(m: Membership) -> Result<str, str> {
         let member = m.members[i]
         if !is_valid_replica_id(member.replica)
             || member.lease_expires_at == 0
+            || is_sentinel_u64(member.lease_expires_at)
+            || is_sentinel_u64(member.ack_round)
             || member.ack_round > m.ack_round
             || !frontier_entries_valid(member.ack.entries) {
             return .Err("membership member or ack invalid")
@@ -3862,7 +4246,16 @@ fn valid_signing_key(key: str) -> bool {
 }
 
 fn valid_envelope_context(context: str) -> bool {
-    if context.len() > 256 { return false }
+    // Context is the replay boundary (document/session id, or
+    // epoch+round for acks): an empty context would make every
+    // envelope replayable everywhere, so it is refused on both
+    // the sign and verify sides instead of being a silent
+    // caller footgun. Same-context replay of a state envelope
+    // remains possible by design and is harmless for state --
+    // merge is idempotent and an old state cannot regress a
+    // newer one -- while acks bind epoch+round in the context,
+    // so a captured ack cannot gate a later round's GC.
+    if context.is_empty() || context.len() > 256 { return false }
     for c in context.chars() {
         let scalar: u32 = c
         if scalar < 32 || scalar == 127 { return false }
@@ -3870,7 +4263,7 @@ fn valid_envelope_context(context: str) -> bool {
     true
 }
 
-fn envelope_mac_hex(key: str, kind: str, sender: str, context: str, payload: str) -> str {
+fn envelope_mac_hex(key: str, kind: str, sender: str, context: str, payload: str) -> Result<str, str> {
     let input = "bloodstack-crdt-signed-v1\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${context.len()}:${context}\u{0}${payload.len()}:${payload}"
     let digest = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(input))
     let hex = "0123456789abcdef"
@@ -3883,7 +4276,10 @@ fn envelope_mac_hex(key: str, kind: str, sender: str, context: str, payload: str
         buf.push_byte(hex.byte((b & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Fail closed: a MAC/hex string that cannot be encoded is an
+    // Err, never an empty string a caller might compare or ship.
+    let parsed = try buf.to_str()
+    match parsed { .Ok(v) => .Ok(v.clone()), .Err(_) => .Err("hex encoding failed") }
 }
 
 /// Sign `payload` (usually a state's try_to_json output) as
@@ -3895,13 +4291,15 @@ pub fn sign_envelope(key: str, kind: str, sender: str, context: str, payload: st
     if !is_valid_replica_id(sender) { return .Err("envelope sender invalid") }
     if !valid_envelope_context(context) { return .Err("envelope context invalid") }
     if json_too_large(payload) { return .Err("envelope payload too large") }
+    let mac = envelope_mac_hex(key, kind, sender, context, payload)
+    if mac is .Err(e) { return .Err(e.clone()) }
     let envelope = SignedEnvelope {
         version: 1,
         kind: kind.clone(),
         sender: sender.clone(),
         context: context.clone(),
         payload: payload.clone(),
-        mac: envelope_mac_hex(key, kind, sender, context, payload),
+        mac: match mac { .Ok(v) => v.clone(), .Err(_) => "" },
     }
     checked_json(std.json.encode(envelope))
 }
@@ -3941,7 +4339,9 @@ pub fn verify_envelope(key: str, expected_kind: str, expected_sender: str, expec
         || json_too_large(e.payload) || e.mac.len() != 64 {
         return .Err("envelope field invalid")
     }
-    let expected_mac = envelope_mac_hex(key, e.kind, e.sender, e.context, e.payload)
+    let mac_result = envelope_mac_hex(key, e.kind, e.sender, e.context, e.payload)
+    if mac_result is .Err(_) { return .Err("envelope MAC mismatch") }
+    let expected_mac = match mac_result { .Ok(v) => v.clone(), .Err(_) => "" }
     if !std.crypto.ct_eq(std.bytes.of_str(expected_mac), std.bytes.of_str(e.mac)) {
         return .Err("envelope MAC mismatch")
     }
@@ -3969,7 +4369,14 @@ pub fn GCounter.from_signed_json(key: str, expected_sender: str, context: str, e
     let state = GCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
     if state is .Err(e) { return .Err(e.clone()) }
     let c = match state { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("invalid") }
-    if !expected_sender.is_empty() && c.replica() != expected_sender {
+    // Replica binding, as on every other type: even with
+    // expected_sender "" (group authentication) the payload
+    // replica must equal the MAC-covered envelope sender, so a
+    // key holder cannot sign as "alice" a counter claiming to be
+    // "bob" and launder the attribution.
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if c.replica() != sender_id {
         return .Err("signed g_counter replica mismatch")
     }
     .Ok(c)
@@ -3983,7 +4390,9 @@ pub fn PNCounter.from_signed_json(key: str, expected_sender: str, context: str, 
     let state = PNCounter.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
     if state is .Err(e) { return .Err(e.clone()) }
     let c = match state { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("invalid") }
-    if !expected_sender.is_empty() && c.replica() != expected_sender {
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if c.replica() != sender_id {
         return .Err("signed pn_counter replica mismatch")
     }
     .Ok(c)
@@ -4066,6 +4475,9 @@ fn ack_context(epoch: u64, round: u64) -> str {
 /// The context binding makes the envelope unusable in another epoch
 /// or round, so a captured ack cannot be replayed to gate later GC.
 pub fn sign_ack_envelope(key: str, replica: str, epoch: u64, round: u64, frontier: Frontier) -> Result<str, str> {
+    if is_sentinel_u64(epoch) || is_sentinel_u64(round) {
+        return .Err("ack epoch or round exhausted")
+    }
     sign_state(key, "ack_frontier", replica, ack_context(epoch, round), frontier.try_to_json())
 }
 
@@ -4127,7 +4539,7 @@ pub struct Ed25519Envelope {
     signature: str
 }
 
-fn bytes_to_hex(bytes: Vec<u8>) -> str {
+fn bytes_to_hex(bytes: Vec<u8>) -> Result<str, str> {
     let hex = "0123456789abcdef"
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -4138,7 +4550,10 @@ fn bytes_to_hex(bytes: Vec<u8>) -> str {
         buf.push_byte(hex.byte((b & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Fail closed: a MAC/hex string that cannot be encoded is an
+    // Err, never an empty string a caller might compare or ship.
+    let parsed = try buf.to_str()
+    match parsed { .Ok(v) => .Ok(v.clone()), .Err(_) => .Err("hex encoding failed") }
 }
 
 /// Strict lowercase-hex decode of exactly `expected_len` bytes.
@@ -4185,7 +4600,9 @@ fn ed25519_point_valid(enc: Vec<u8>) -> bool {
         }
         if rest_ff && enc[0] >= 0xed { return false }
     }
-    let hex = bytes_to_hex(enc)
+    let hex_result = bytes_to_hex(enc)
+    if hex_result is .Err(_) { return false }
+    let hex = match hex_result { .Ok(v) => v.clone(), .Err(_) => "" }
     for bad in [
         "0000000000000000000000000000000000000000000000000000000000000000",
         "0100000000000000000000000000000000000000000000000000000000000000",
@@ -4241,7 +4658,10 @@ pub fn ed25519_public_key_hex(seed: [u8; 32]) -> str {
     let public = std.crypto.ed25519_public(seed)
     let bytes = Vec.new<u8>()
     for b in public { bytes.push(b) }
-    bytes_to_hex(bytes)
+    // Hex of ASCII digits cannot fail to encode; if it ever did,
+    // the empty string fails strict hex decode at verify time
+    // (fail closed) instead of naming a wrong key.
+    match bytes_to_hex(bytes) { .Ok(v) => v.clone(), .Err(_) => "" }
 }
 
 /// Sign `payload` as `sender` for `kind` within `context` with the
@@ -4256,6 +4676,8 @@ pub fn sign_envelope_ed25519(seed: [u8; 32], kind: str, sender: str, context: st
     let raw_sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input))
     let sig = Vec.new<u8>()
     for b in raw_sig { sig.push(b) }
+    let signature = bytes_to_hex(sig)
+    if signature is .Err(e) { return .Err(e.clone()) }
     let envelope = Ed25519Envelope {
         version: 1,
         alg: "ed25519".clone(),
@@ -4263,7 +4685,7 @@ pub fn sign_envelope_ed25519(seed: [u8; 32], kind: str, sender: str, context: st
         sender: sender.clone(),
         context: context.clone(),
         payload: payload.clone(),
-        signature: bytes_to_hex(sig),
+        signature: match signature { .Ok(v) => v.clone(), .Err(_) => "" },
     }
     checked_json(std.json.encode(envelope))
 }
@@ -4435,6 +4857,9 @@ pub fn RgaText.from_signed_json_ed25519(public_key_hex: str, expected_sender: st
 /// makes the envelope unusable in another epoch or round, so a
 /// captured ack cannot be replayed to gate later GC.
 pub fn sign_ack_envelope_ed25519(seed: [u8; 32], replica: str, epoch: u64, round: u64, frontier: Frontier) -> Result<str, str> {
+    if is_sentinel_u64(epoch) || is_sentinel_u64(round) {
+        return .Err("ack epoch or round exhausted")
+    }
     sign_state_ed25519(seed, "ack_frontier", replica, ack_context(epoch, round), frontier.try_to_json())
 }
 

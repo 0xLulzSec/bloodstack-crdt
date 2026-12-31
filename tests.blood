@@ -532,41 +532,74 @@ test "invalid replica ids fail closed on every type" {
 }
 
 test "seq exhaustion is explicit and changes nothing" {
-    let s = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":18446744073709551615,\"adds\":[],\"removes\":[]}"))
+    // Pin reversed (BLOODSTACK-CRDT-01): sentinel seq/slot values
+    // (MAX-1/MAX) used to be accepted here as "exhausted but
+    // well-formed" state. That acceptance was the viral brick:
+    // merging such a state healed the victim replica's seq to the
+    // sentinel and spread through to_json. Ingress now rejects
+    // sentinels outright; MAX-2 is the last admissible value and
+    // minting past it fails explicitly, changing nothing.
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":18446744073709551615,\"adds\":[],\"removes\":[]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":18446744073709551614,\"adds\":[],\"removes\":[]}") is .Err(_)
+    let s = must_or(ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"a\",\"seq\":18446744073709551613,\"adds\":[],\"removes\":[]}"))
     assert s.try_add("apple") is .Err(_)
     assert s.add("apple").is_root()
     assert s.is_empty()
-    let m = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"a\",\"seq\":18446744073709551615,\"entries\":[],\"removes\":[]}"))
+    // Forking to a fresh incarnation recovers minting.
+    let forked = s.with_replica("b")
+    assert forked.try_add("apple") is .Ok(_)
+    assert MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"a\",\"seq\":18446744073709551615,\"entries\":[],\"removes\":[]}") is .Err(_)
+    let m = must_mv(MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"a\",\"seq\":18446744073709551613,\"entries\":[],\"removes\":[]}"))
     assert m.try_set("x") is .Err(_)
     assert !m.is_set()
-    // RGA: one seq slot left, two characters must fail atomically.
-    let t = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[]}"))
-    assert !t.append("xy")
+    // RGA: seq at MAX-2 is admissible state but mints nothing
+    // more; the append fails atomically, and a fresh fork (bare
+    // clock, no nodes behind it) recovers.
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[]}") is .Err(_)
+    let t = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551613,\"nodes\":[]}"))
+    assert !t.append("x")
     assert t.is_empty()
-    assert t.append("x")
-    assert t.text() == "x"
-    assert !t.append("y")
-    assert t.text() == "x"
-    // Counter slot overflow: no silent saturation, state unchanged.
-    let c = must_g(GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551615}]}"))
+    let t_forked = t.with_replica("b")
+    assert t_forked.append("x")
+    assert t_forked.text() == "x"
+    // Counter slot: sentinel slots rejected at ingress; a slot at
+    // MAX-2 cannot increment further, no silent saturation.
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551615}]}") is .Err(_)
+    assert GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551614}]}") is .Err(_)
+    let c = must_g(GCounter.from_json("{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"a\",\"counts\":[{\"replica\":\"a\",\"value\":18446744073709551613}]}"))
     assert c.try_increment(1) is .Err(_)
     c.increment(1)
-    assert c.count_for("a") == 18446744073709551615
+    assert c.count_for("a") == 18446744073709551613
+    // Incrementing straight into the sentinel band is refused
+    // atomically from a small slot too.
+    let small = GCounter.new("a")
+    assert small.try_increment(18446744073709551614) is .Err(_)
+    assert small.value() == 0
+    assert small.try_increment(18446744073709551613) is .Ok(_)
 }
 
 test "lww timestamp poisoning is rejected and legit write still wins" {
     let r = LWWRegister.with_value("a", "real", 100)
     assert !r.set("poison", 18446744073709551615)
-    let evil = must_lww(LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"poison\",\"timestamp\":18446744073709551614,\"writer\":\"evil\"}"))
-    // Legacy merge cannot know now; bounded merge rejects far-future.
+    assert !r.set("poison", 18446744073709551614)
+    // Pin reversed (BLOODSTACK-CRDT-03): a MAX-1 timestamp used to
+    // be accepted by the default from_json/merge path and then won
+    // forever. Sentinel timestamps are now rejected everywhere,
+    // including the bounded path at a sentinel "now".
+    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"poison\",\"timestamp\":18446744073709551614,\"writer\":\"evil\"}") is .Err(_)
+    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"p\",\"timestamp\":18446744073709551615,\"writer\":\"evil\"}") is .Err(_)
+    assert !lww_timestamp_within_drift(18446744073709551614, 18446744073709551614, 10)
+    // Below-sentinel far-future is still only bounded-path
+    // territory: legacy merge cannot know now, bounded merge and
+    // bounded ingress reject it, and a legit write still wins.
+    let evil = must_lww(LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"poison\",\"timestamp\":18446744073709551613,\"writer\":\"evil\"}"))
     assert !r.merge_bounded(evil, 100, 10)
     assert r.value() == "real"
     assert r.set_bounded("next", 105, 100, 10)
     assert r.value() == "next"
     assert !r.set_bounded("future", 1000, 100, 10)
-    assert LWWRegister.from_json("{\"version\":1,\"kind\":\"lww_register\",\"replica\":\"evil\",\"value\":\"p\",\"timestamp\":18446744073709551615,\"writer\":\"evil\"}") is .Err(_)
     assert LWWRegister.from_json_bounded(evil.to_json(), 100, 10) is .Err(_)
-    assert LWWRegister.from_json_bounded(evil.to_json(), 18446744073709551614, 10) is .Ok(_)
+    assert LWWRegister.from_json_bounded(evil.to_json(), 18446744073709551613, 10) is .Ok(_)
     assert lww_timestamp_within_drift(110, 100, 10)
     assert !lww_timestamp_within_drift(111, 100, 10)
 }
@@ -993,11 +1026,18 @@ test "membership negative joins renewals and exhausted epoch" {
     assert m.join("a", 0, 10) is .Ok(10)
     assert m.renew("a", 10, 10) is .Err(_)
     assert Membership.try_new(0) is .Err(_)
-    let exhausted = must_membership(Membership.try_new(18446744073709551615))
+    // Pin reversed (BLOODSTACK-CRDT-04): sentinel epoch/ack_round
+    // used to construct/restore a permanently bricked view. They
+    // are rejected at try_new and from_json; MAX-2 constructs but
+    // cannot bump, so joins fail explicitly instead of wrapping.
+    assert Membership.try_new(18446744073709551615) is .Err(_)
+    assert Membership.try_new(18446744073709551614) is .Err(_)
+    let exhausted = must_membership(Membership.try_new(18446744073709551613))
     assert exhausted.join("a", 0, 10) is .Err(_)
     assert exhausted.member_count() == 0
-    let round_max = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":18446744073709551615,\"members\":[]}"))
-    assert round_max.begin_ack_round() is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":18446744073709551615,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":1,\"ack_round\":18446744073709551614,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":18446744073709551614,\"ack_round\":0,\"members\":[]}") is .Err(_)
 }
 
 test "membership ack rounds gate the stable frontier" {
@@ -1423,9 +1463,17 @@ test "negative membership clock regression cannot resurrect expired member" {
 test "negative membership adopt rejects exhausted epoch and invalid view" {
     let m = Membership.new()
     m.join("a", 0, 1000)
-    // Adopting an epoch-MAX view would brick this view forever.
-    let exhausted = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":18446744073709551615,\"ack_round\":0,\"members\":[]}"))
-    assert !m.adopt(exhausted)
+    // A sentinel-epoch view cannot even be restored, let alone
+    // adopted into a healthy view to brick it forever.
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":18446744073709551615,\"ack_round\":0,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":18446744073709551614,\"ack_round\":0,\"members\":[]}") is .Err(_)
+    // The last admissible epoch adopts, but then cannot bump:
+    // joins fail explicitly rather than entering the sentinel.
+    let exhausted = must_membership(Membership.try_new(18446744073709551613))
+    assert m.adopt(exhausted)
+    assert m.join("z", 0, 1000) is .Err(_)
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
     assert m.member_count() == 1
     assert m.join("b", 0, 1000) is .Ok(_)
     // Split brain: equal epochs with divergent members, neither
@@ -1448,10 +1496,14 @@ test "negative membership adopt rejects exhausted epoch and invalid view" {
 }
 
 test "membership ack round max does not wrap" {
-    let m = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":18446744073709551615,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":18446744073709551615,\"ack\":{\"entries\":[{\"replica\":\"x\",\"value\":7}]}}]}"))
+    // Sentinel ack_round (view or member) is rejected at ingress;
+    // MAX-2 restores, serves its round, and cannot begin another.
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":18446744073709551615,\"members\":[]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":18446744073709551614,\"members\":[]}") is .Err(_)
+    let m = must_membership(Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":18446744073709551613,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":18446744073709551613,\"ack\":{\"entries\":[{\"replica\":\"x\",\"value\":7}]}}]}"))
     assert m.stable_frontier(1).get("x") == 7
     assert m.begin_ack_round() is .Err(_)
-    assert m.ack_round() == 18446744073709551615
+    assert m.ack_round() == 18446744073709551613
     assert m.ack("a", frontier_of("x", 9), 1)
     assert m.stable_frontier(1).get("x") == 9
     assert !m.ack_in_round("a", frontier_of("x", 99), 1, 0)
@@ -1619,8 +1671,8 @@ test "negative membership rejected join renew cannot freeze clock" {
     assert m.last_now() == 10
     assert m.can_write("a", 10)
     assert std.text.join(m.active_members(10), ",") == "a,b"
-    // Rejected join on an exhausted epoch likewise.
-    let exhausted = must_membership(Membership.try_new(18446744073709551615))
+    // Rejected join on an exhausted (MAX-2) epoch likewise.
+    let exhausted = must_membership(Membership.try_new(18446744073709551613))
     assert exhausted.join("a", 1000000000, 10) is .Err(_)
     assert exhausted.last_now() == 0
     assert exhausted.member_count() == 0
@@ -1815,43 +1867,63 @@ test "negative membership ghost and stale fence checks cannot freeze clock" {
 test "negative membership last now max view rejected" {
     // Crafted JSON with a bricked clock latch is an Err...
     assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":99,\"ack_round\":0,\"last_now\":18446744073709551615,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
-    // ...and a newer-epoch view observed at MAX cannot be adopted
-    // into a healthy view to freeze it.
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":99,\"ack_round\":0,\"last_now\":18446744073709551614,\"members\":[]}") is .Err(_)
+    // Pin reversed (BLOODSTACK-CRDT-04): observe_time(MAX) used to
+    // latch the bricked clock into a live view. A sentinel clock
+    // reading is now ignored, so the view stays usable and a
+    // newer-epoch view that merely observed one adopts cleanly.
     let m = Membership.new()
     assert m.join("a", 0, 1000) is .Ok(_)
-    let bricked = m.duplicate()
-    assert bricked.join("b", 0, 1000) is .Ok(_)
-    let _ = bricked.observe_time(18446744073709551615)
-    assert !m.adopt(bricked)
+    let observed = m.duplicate()
+    assert observed.join("b", 0, 1000) is .Ok(_)
+    assert observed.observe_time(18446744073709551615) == 0
+    assert observed.observe_time(18446744073709551614) == 0
+    assert observed.last_now() == 0
+    assert m.adopt(observed)
     assert m.can_write("a", 10)
     assert m.join("c", 10, 100) is .Ok(_)
+    assert m.observe_time(18446744073709551615) == 10
+    assert m.can_write("a", 10)
 }
 
 test "negative rga seq max crafted rejected and rotation recovers" {
     // Crafted wire state at Lamport exhaustion is an Err, never
-    // a mergeable poison for every recipient's inserts.
+    // a mergeable poison for every recipient's inserts. Pin
+    // reversed (BLOODSTACK-CRDT-01): sentinel node/parent seqs
+    // used to be accepted and raised every recipient's floor.
     assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551615,\"nodes\":[]}") is .Err(_)
-    // A genuine MAX-seq node merged in exhausts the current
-    // replica, but rotating to a fresh incarnation recovers
-    // (dots stay unique; convergence stays deterministic).
-    let exhausted = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[{\"replica\":\"a\",\"seq\":18446744073709551615,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}"))
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551614,\"nodes\":[]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[{\"replica\":\"a\",\"seq\":18446744073709551615,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[{\"replica\":\"a\",\"seq\":18446744073709551614,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"victim\",\"parent_seq\":18446744073709551615,\"value\":\"x\",\"deleted\":false}]}") is .Err(_)
+    // A bare top-of-range clock (seq MAX-2, no nodes) merging in
+    // does not brick the victim: the unbacked peer clock is not
+    // adopted, inserts keep working, and nothing spreads.
+    let bare = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"evil\",\"seq\":18446744073709551613,\"nodes\":[]}"))
     let legit = RgaText.new("c")
     legit.append("hi")
-    legit.merge(exhausted)
-    assert legit.try_insert(0, "y") is .Err(_)
-    let rotated = legit.with_replica("d")
+    legit.merge(bare)
+    assert legit.try_insert(0, "y") is .Ok(1)
+    assert legit.text().len() == 3
+    // A genuine MAX-2 node is admissible state and exhausts the
+    // current replica's Lamport clock; rotating to a fresh
+    // incarnation recovers (dots stay unique; convergence stays
+    // deterministic), forking to the same replica does not.
+    let exhausted = must_rga(RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":18446744073709551613,\"nodes\":[{\"replica\":\"a\",\"seq\":18446744073709551613,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}]}"))
+    let victim = RgaText.new("c")
+    victim.append("hi")
+    victim.merge(exhausted)
+    assert victim.try_insert(0, "y") is .Err(_)
+    let rotated = victim.with_replica("d")
     assert rotated.try_insert(0, "y") is .Ok(1)
     assert rotated.text().len() == 4
-    // Forking to the same exhausted replica does not recover:
-    // its dot space is spent.
-    let same = legit.with_replica("c")
+    let same = victim.with_replica("c")
     assert same.try_insert(0, "y") is .Err(_)
-    // try_to_json refuses exhausted state instead of emitting
-    // JSON from_json would reject.
-    assert legit.try_to_json() is .Err(_)
+    // MAX-2 state is admissible, so try_to_json emits it and
+    // from_json accepts it back; the rotated restart survives
+    // the wire without re-bricking the fresh incarnation.
+    assert victim.try_to_json() is .Ok(_)
     assert rotated.try_to_json() is .Ok(_)
-    // The rotated restart survives the wire: decoding its JSON
-    // does not re-brick the fresh incarnation.
     let wire = rotated.try_to_json()
     let encoded = match wire { .Ok(v) => v.clone(), .Err(_) => "" }
     let decoded = must_rga(RgaText.from_json(encoded))
@@ -2066,13 +2138,19 @@ test "negative signed ack lying replay and max frontier rejected" {
     // Replay of the previous round's ack: context binding rejects.
     assert !m.ack_signed(key, ack_a, 10)
     assert m.stable_frontier(10).is_empty()
-    // MAX ack frontier is the exhaustion sentinel, signed or not.
+    // Sentinel ack frontier is rejected on every path, signed or
+    // not: observe refuses to record it in the first place, so
+    // the in-memory frontier can no longer launder it into an
+    // ack, a signed envelope, or a gc gate.
     let lie = Frontier.new()
-    let _ = lie.observe("a", 18446744073709551615)
-    assert sign_ack_envelope(key, "a", m.epoch(), m.ack_round(), lie) is .Err(_)
-    assert !m.ack("a", lie, 10)
+    assert !lie.observe("a", 18446744073709551615)
+    assert !lie.observe("a", 18446744073709551614)
+    assert lie.is_empty()
     assert Frontier.from_json("{\"entries\":[{\"replica\":\"a\",\"value\":18446744073709551615}]}") is .Err(_)
-    assert lie.try_to_json() is .Err(_)
+    assert Frontier.from_json("{\"entries\":[{\"replica\":\"a\",\"value\":18446744073709551614}]}") is .Err(_)
+    // An empty ack records nothing and gates no GC.
+    assert m.ack("a", lie, 10)
+    assert m.stable_frontier(10).is_empty()
 }
 
 test "signed counters mv rga round trip" {
@@ -2266,10 +2344,12 @@ test "negative ed25519 ack impersonation and replay rejected" {
     assert !m.ack_signed_ed25519(bob_pub, "alice", ack_bob2, 10)
     assert !m.ack_signed_ed25519(alice_pub, "alice", ack_alice, 10)
     assert m.stable_frontier(10).is_empty()
-    // MAX ack frontier is the exhaustion sentinel, signed or not.
+    // Sentinel ack frontier cannot be constructed in memory:
+    // observe refuses it, signed or not.
     let lie = Frontier.new()
-    let _ = lie.observe("alice", 18446744073709551615)
-    assert sign_ack_envelope_ed25519(alice_seed, "alice", m.epoch(), m.ack_round(), lie) is .Err(_)
+    assert !lie.observe("alice", 18446744073709551615)
+    assert !lie.observe("alice", 18446744073709551614)
+    assert lie.is_empty()
 }
 
 test "audit gc acknowledged keeps parent of concurrent insert" {
@@ -2289,4 +2369,234 @@ test "audit gc acknowledged keeps parent of concurrent insert" {
     t.merge(peer)
     assert t.text() == "aZy"
     assert peer.merged(t).text() == "aZy"
+}
+
+// ---------- audit 2026-12-31 sentinel hardening (CRDT-01..06) ----------
+
+test "negative sentinel viral state rejected and victim still writes" {
+    // BLOODSTACK-CRDT-01 (+ Rumi CRDT01): one crafted state with a
+    // sentinel dot for "victim" must not brick victim or spread.
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[{\"value\":\"x\",\"replica\":\"victim\",\"seq\":18446744073709551615}],\"removes\":[]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[{\"value\":\"x\",\"replica\":\"victim\",\"seq\":18446744073709551614}],\"removes\":[]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[],\"removes\":[{\"replica\":\"victim\",\"seq\":18446744073709551615}]}") is .Err(_)
+    assert ORSet.from_json("{\"version\":1,\"kind\":\"or_set\",\"replica\":\"evil\",\"seq\":0,\"adds\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551614}]}") is .Err(_)
+    assert MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"evil\",\"seq\":0,\"entries\":[{\"value\":\"x\",\"replica\":\"victim\",\"seq\":18446744073709551615}],\"removes\":[]}") is .Err(_)
+    assert MVRegister.from_json("{\"version\":1,\"kind\":\"mv_register\",\"replica\":\"evil\",\"seq\":0,\"entries\":[],\"removes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551614}]}") is .Err(_)
+    assert RgaText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"evil\",\"seq\":0,\"nodes\":[],\"gc_ranges\":[{\"replica\":\"victim\",\"lo\":1,\"hi\":18446744073709551614}]}") is .Err(_)
+    assert PNCounter.from_json("{\"version\":1,\"kind\":\"pn_counter\",\"replica\":\"evil\",\"positive\":[{\"replica\":\"victim\",\"value\":18446744073709551615}],\"negative\":[]}") is .Err(_)
+    assert PNCounter.from_json("{\"version\":1,\"kind\":\"pn_counter\",\"replica\":\"evil\",\"positive\":[],\"negative\":[{\"replica\":\"victim\",\"value\":18446744073709551614}]}") is .Err(_)
+    // Merge path (hand-assembled/legacy state that never passed
+    // from_json): sentinel dots/ranges/slots are dropped, never
+    // adopted, and the victim keeps writing afterwards.
+    let victim = ORSet.new("victim")
+    victim.add("keep")
+    let poison = ORSet {
+        version: 1, kind: "or_set", replica: "evil", seq: 18446744073709551615,
+        adds: [OrEntry { value: "x", replica: "victim", seq: 18446744073709551615 }],
+        removes: [dot("victim", 18446744073709551614)],
+        gc_ranges: [DotRange { replica: "victim", lo: 1, hi: 18446744073709551614 }],
+    }
+    victim.merge(poison)
+    assert victim.contains("keep")
+    assert !victim.contains("x")
+    assert victim.try_add("more") is .Ok(_)
+    assert victim.try_to_json() is .Ok(_)
+    // Nothing sentinel spreads to the next replica.
+    let next = ORSet.new("next")
+    next.merge(victim)
+    assert next.contains("keep") && next.contains("more")
+    let mv_victim = MVRegister.new("victim")
+    mv_victim.set("keep")
+    mv_victim.merge(MVRegister {
+        version: 1, kind: "mv_register", replica: "evil", seq: 0,
+        entries: [OrEntry { value: "x", replica: "victim", seq: 18446744073709551614 }],
+        removes: [],
+        gc_ranges: [DotRange { replica: "victim", lo: 1, hi: 18446744073709551614 }],
+    })
+    assert mv_victim.values().len() == 1
+    assert mv_victim.try_set("more") is .Ok(_)
+    let counter = GCounter.new("victim")
+    counter.increment(3)
+    counter.merge(GCounter {
+        version: 1, kind: "g_counter", replica: "evil",
+        counts: [CountEntry { replica: "victim", value: 18446744073709551615 }],
+    })
+    assert counter.count_for("victim") == 3
+    assert counter.try_increment(1) is .Ok(_)
+    assert counter.count_for("victim") == 4
+    let text = RgaText.new("victim")
+    text.append("hi")
+    text.merge(RgaText {
+        version: 1, kind: "rga_text", replica: "evil", seq: 18446744073709551615,
+        nodes: [RgaNode { replica: "victim", seq: 18446744073709551615, parent_replica: "", parent_seq: 0, value: "x", deleted: false }],
+        gc_ranges: [DotRange { replica: "victim", lo: 1, hi: 18446744073709551614 }],
+    })
+    assert text.text() == "hi"
+    assert text.append("!")
+    assert text.text() == "hi!"
+    // apply_delta is merge, so the same sanitization applies.
+    let delta_victim = ORSet.new("victim")
+    delta_victim.apply_delta(poison)
+    assert delta_victim.try_add("alive") is .Ok(_)
+}
+
+test "negative frontier sentinel observe gc delta ack fail closed" {
+    // BLOODSTACK-CRDT-02 (+ Rumi CRDT02): observe/gc/delta/ack
+    // must enforce the same sentinel + replica bounds as JSON.
+    let f = Frontier.new()
+    assert !f.observe("victim", 18446744073709551615)
+    assert !f.observe("victim", 18446744073709551614)
+    assert f.is_empty()
+    // Unbounded/invalid replica ids are refused too.
+    let long_id = repeated_zero(129)
+    assert !f.observe(long_id, 1)
+    assert !f.observe("bad\nid", 1)
+    assert !f.observe("", 1)
+    assert f.observe("victim", 5)
+    assert f.get("victim") == 5
+    // Hand-assembled sentinel frontier gates no GC on any type.
+    let lie = Frontier { entries: [CountEntry { replica: "a", value: 18446744073709551615 }] }
+    let s = ORSet.new("a")
+    s.add("apple")
+    s.add("pear")
+    assert s.remove("apple")
+    assert s.gc(lie.duplicate()) == 0
+    assert s.gc_acknowledged([lie.duplicate()]) == 0
+    assert s.tombstone_count() == 1
+    assert s.contains("pear")
+    let mv = MVRegister.new("a")
+    mv.set("one")
+    mv.set("two")
+    assert mv.gc(lie.duplicate()) == 0
+    assert mv.tombstone_count() == 1
+    let t = RgaText.new("a")
+    t.append("ab")
+    assert t.delete(0)
+    assert t.gc(lie.duplicate()) == 0
+    assert t.tombstone_count() == 1
+    // delta_since with a sentinel frontier falls back to full
+    // state instead of under-delivering everything.
+    let delta = s.delta_since(lie.duplicate())
+    assert delta.contains("pear")
+    assert delta.tombstone_count() == 1
+    let g = GCounter.new("a")
+    g.increment(7)
+    assert g.delta_since(lie.duplicate()).value() == 7
+    // Ack path: sentinel ack records nothing.
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
+    assert m.begin_ack_round() is .Ok(_)
+    assert !m.ack("a", lie.duplicate(), 10)
+    assert m.stable_frontier(10).is_empty()
+    // Frontier merge never adopts a sentinel entry.
+    let merged = frontier_of("a", 3)
+    merged.merge(lie)
+    assert merged.get("a") == 3
+    assert merged.try_to_json() is .Ok(_)
+}
+
+test "negative lww sentinel merge ignored legit still wins" {
+    // BLOODSTACK-CRDT-03: sentinel write via merge/set/from_json
+    // never enters state; a later legit write still wins.
+    let r = LWWRegister.with_value("a", "real", 100)
+    r.merge(LWWRegister {
+        version: 1, kind: "lww_register", replica: "evil",
+        value: "poison", timestamp: 18446744073709551614, writer: "evil",
+    })
+    assert r.value() == "real"
+    assert r.set("next", 101)
+    assert r.value() == "next"
+    assert r.try_to_json() is .Ok(_)
+}
+
+test "negative membership sentinel lease and ack context rejected" {
+    // BLOODSTACK-CRDT-04: sentinel lease/member ack_round at
+    // ingress, sentinel epoch/round ack envelopes, adopt guard.
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":0,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":18446744073709551615,\"ack_round\":0,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    assert Membership.from_json("{\"version\":1,\"kind\":\"membership\",\"epoch\":5,\"ack_round\":0,\"members\":[{\"replica\":\"a\",\"lease_expires_at\":1000,\"ack_round\":18446744073709551614,\"ack\":{\"entries\":[]}}]}") is .Err(_)
+    let m = Membership.new()
+    assert m.join("a", 0, 1000) is .Ok(_)
+    let sentinel_round = Membership {
+        version: 1, kind: "membership", epoch: 99,
+        ack_round: 18446744073709551615, last_now: .None, members: [],
+    }
+    assert !m.adopt(sentinel_round)
+    assert m.can_write("a", 10)
+    let key = fake_signing_key()
+    assert sign_ack_envelope(key, "a", 18446744073709551615, 1, Frontier.new()) is .Err(_)
+    assert sign_ack_envelope(key, "a", 1, 18446744073709551614, Frontier.new()) is .Err(_)
+    // A lease that would expire in the sentinel band is refused
+    // and does not latch the claimed time.
+    assert m.join("b", 18446744073709551613, 10) is .Err(_)
+    assert m.last_now() == 10
+    assert m.can_write("a", 10)
+}
+
+test "negative signed counter sender binding and empty context" {
+    // BLOODSTACK-CRDT-05: counter payload replica binds to the
+    // envelope sender even with expected_sender "" (group auth),
+    // as on every other type; empty context is refused so an
+    // envelope always carries its replay boundary.
+    let key = fake_signing_key()
+    let bob_state = "{\"version\":1,\"kind\":\"g_counter\",\"replica\":\"bob\",\"counts\":[{\"replica\":\"bob\",\"value\":5}]}"
+    let forged = must_signed(sign_envelope(key, "g_counter", "alice", "doc-1", bob_state))
+    assert GCounter.from_signed_json(key, "", "doc-1", forged) is .Err(_)
+    assert GCounter.from_signed_json(key, "alice", "doc-1", forged) is .Err(_)
+    let bob_pn = "{\"version\":1,\"kind\":\"pn_counter\",\"replica\":\"bob\",\"positive\":[{\"replica\":\"bob\",\"value\":5}],\"negative\":[]}"
+    let forged_pn = must_signed(sign_envelope(key, "pn_counter", "alice", "doc-1", bob_pn))
+    assert PNCounter.from_signed_json(key, "", "doc-1", forged_pn) is .Err(_)
+    // Honest counter with expected_sender "" still verifies.
+    let g = GCounter.new("alice")
+    g.increment(3)
+    let honest = must_signed(g.to_signed_json(key, "doc-1"))
+    assert must_g(GCounter.from_signed_json(key, "", "doc-1", honest)).value() == 3
+    // Empty context: refused on sign and verify, HMAC and Ed25519.
+    assert g.to_signed_json(key, "") is .Err(_)
+    assert sign_envelope(key, "g_counter", "alice", "", bob_state) is .Err(_)
+    assert verify_envelope(key, "g_counter", "alice", "", honest) is .Err(_)
+    let seed = fake_ed25519_seed(10)
+    assert g.to_signed_json_ed25519(seed, "") is .Err(_)
+    assert sign_envelope_ed25519(seed, "g_counter", "alice", "", bob_state) is .Err(_)
+    // Same-context replay of an old state envelope cannot regress
+    // a newer state: merge is idempotent and monotone.
+    let newer = GCounter.new("alice")
+    newer.increment(10)
+    let replayed = must_g(GCounter.from_signed_json(key, "alice", "doc-1", honest))
+    newer.merge(replayed)
+    assert newer.value() == 10
+    newer.merge(replayed)
+    assert newer.value() == 10
+}
+
+test "frontier minimum duplicate entries and missing member" {
+    // BLOODSTACK-CRDT-06: duplicate entries inside one frontier
+    // count once, so a member that never acked still blocks.
+    let dup = Frontier { entries: [
+        CountEntry { replica: "x", value: 5 },
+        CountEntry { replica: "x", value: 5 },
+    ] }
+    let empty = Frontier.new()
+    assert Frontier.minimum([dup.duplicate(), empty.duplicate()]).get("x") == 0
+    assert Frontier.minimum([dup.duplicate(), frontier_of("x", 3)]).get("x") == 3
+    assert Frontier.minimum([frontier_of("x", 5), frontier_of("y", 5)]).is_empty()
+    let s = ORSet.new("a")
+    s.add("apple")
+    assert s.remove("apple")
+    assert s.gc_acknowledged([dup, empty]) == 0
+    assert s.tombstone_count() == 1
+}
+
+test "merged state past caps fails try to json closed" {
+    // BLOODSTACK-CRDT-06: two admissible states can merge past
+    // max_entries; try_to_json then refuses (fail closed) instead
+    // of emitting JSON from_json would reject. No chunking path
+    // exists -- delta_since_state is the bounded transfer form.
+    let a = ORSet.new("a")
+    assert a.add_many(numbered_values(0, 60001)) == 60001
+    let b = ORSet.new("b")
+    assert b.add_many(numbered_values(60001, 60001)) == 60001
+    a.merge(b)
+    assert a.add_count() == 120002
+    assert a.try_to_json() is .Err(_)
+    assert a.contains("v0") && a.contains("v120001")
 }
