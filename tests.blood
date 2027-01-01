@@ -2808,3 +2808,305 @@ test "negative signed ack v2 replay rejected" {
     assert m.ack_signed_v2(key, ack_b, mut window, 10, 5)
     assert m.stable_frontier(10).get("a") == 1
 }
+
+// ---------- authenticated + sealed merge (allowlist, AEAD) ----------
+
+fn fake_nonce(base: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 12 { break }
+        nonce[i] = (base + i + 1).to_u8()
+        i = i + 1
+    }
+    nonce
+}
+
+fn must_sender(r: Result<MergeSender, str>) -> MergeSender {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => must_sender(MergeSender.try_new("unreachable", "doc-1", 1)) }
+}
+
+fn must_allowlist(r: Result<PeerAllowlist, str>) -> PeerAllowlist {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => PeerAllowlist.new() }
+}
+
+// Alice (sign 10, enc 110) and bob (sign 20, enc 120), epoch 1.
+fn alice_bob_allowlist() -> PeerAllowlist {
+    let allowlist = PeerAllowlist.new()
+    assert allowlist.add("alice", ed25519_public_key_hex(fake_ed25519_seed(10)), x25519_public_key_hex(fake_ed25519_seed(110)), 1)
+    assert allowlist.add("bob", ed25519_public_key_hex(fake_ed25519_seed(20)), x25519_public_key_hex(fake_ed25519_seed(120)), 1)
+    allowlist.duplicate()
+}
+
+test "allowlist enrol duplicate key revoke rotate fail closed" {
+    let allowlist = PeerAllowlist.new()
+    // Empty allowlist admits nobody.
+    assert !allowlist.is_allowed("alice")
+    let alice_sign = ed25519_public_key_hex(fake_ed25519_seed(10))
+    let alice_enc = x25519_public_key_hex(fake_ed25519_seed(110))
+    assert allowlist.add("alice", alice_sign, alice_enc, 1)
+    assert allowlist.is_allowed("alice")
+    assert allowlist.peer_count() == 1
+    // Duplicate peer, same key under another id, small-order and
+    // malformed keys, sentinel epoch: all refused, nothing added.
+    assert !allowlist.add("alice", ed25519_public_key_hex(fake_ed25519_seed(30)), "", 1)
+    assert !allowlist.add("mallory", alice_sign, "", 1)
+    assert !allowlist.add("mallory", ed25519_public_key_hex(fake_ed25519_seed(30)), ed25519_public_key_hex(fake_ed25519_seed(30)), 1)
+    assert !allowlist.add("mallory", ed25519_public_key_hex(fake_ed25519_seed(30)), alice_enc, 1)
+    assert !allowlist.add("mallory", repeated_zero(64), "", 1)
+    assert !allowlist.add("mallory", ed25519_public_key_hex(fake_ed25519_seed(30)), repeated_zero(64), 1)
+    assert !allowlist.add("mallory", "abcd", "", 1)
+    assert !allowlist.add("mallory", ed25519_public_key_hex(fake_ed25519_seed(30)), "", 18446744073709551615)
+    assert allowlist.peer_count() == 1
+    // Rotation needs a strictly greater epoch.
+    let alice_sign2 = ed25519_public_key_hex(fake_ed25519_seed(11))
+    assert !allowlist.rotate("alice", alice_sign2, alice_enc, 1)
+    assert !allowlist.rotate("alice", alice_sign2, alice_enc, 0)
+    assert allowlist.rotate("alice", alice_sign2, alice_enc, 2)
+    assert allowlist.epoch_of("alice") == 2
+    // Revocation is a tombstone: keys cannot be re-enrolled to
+    // another id, and re-enrolment needs a greater epoch.
+    assert allowlist.revoke("alice")
+    assert !allowlist.is_allowed("alice")
+    assert !allowlist.revoke("alice")
+    assert !allowlist.add("mallory", alice_sign2, "", 1)
+    assert !allowlist.rotate("alice", alice_sign, alice_enc, 2)
+    assert allowlist.rotate("alice", alice_sign, alice_enc, 3)
+    assert allowlist.is_allowed("alice")
+    // Persistence round-trips; crafted registries fail closed.
+    let restored = must_allowlist(PeerAllowlist.from_json(must_signed(allowlist.try_to_json())))
+    assert restored.is_allowed("alice")
+    assert restored.epoch_of("alice") == 3
+    let dup_key = "{\"version\":1,\"kind\":\"peer_allowlist\",\"entries\":[{\"peer\":\"a\",\"signing_key\":\"${alice_sign}\",\"encryption_key\":\"\",\"epoch\":1,\"revoked\":false},{\"peer\":\"b\",\"signing_key\":\"${alice_sign}\",\"encryption_key\":\"\",\"epoch\":1,\"revoked\":false}]}"
+    assert PeerAllowlist.from_json(dup_key) is .Err(_)
+    let dup_peer = "{\"version\":1,\"kind\":\"peer_allowlist\",\"entries\":[{\"peer\":\"a\",\"signing_key\":\"${alice_sign}\",\"encryption_key\":\"\",\"epoch\":1,\"revoked\":false},{\"peer\":\"a\",\"signing_key\":\"${alice_sign2}\",\"encryption_key\":\"\",\"epoch\":1,\"revoked\":false}]}"
+    assert PeerAllowlist.from_json(dup_peer) is .Err(_)
+    assert PeerAllowlist.from_json("{\"version\":2,\"kind\":\"peer_allowlist\",\"entries\":[]}") is .Err(_)
+}
+
+test "authenticated merge allowlisted peer only forged replay tamper rejected" {
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let mallory_seed = fake_ed25519_seed(60)
+    let alice_sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let alice = ORSet.new("alice")
+    alice.add("keep")
+    let envelope = must_signed(alice.to_authenticated_merge_json(allowlist, mut alice_sender, alice_seed, 100))
+    assert alice_sender.next_seq() == 2
+    let bob = ORSet.new("bob")
+    let window = ReplayWindow.new()
+    assert bob.merge_authenticated(allowlist, "doc-1", envelope, mut window, 100, 10)
+    assert bob.contains("keep")
+    // Replay of the captured envelope merges nothing twice.
+    assert !bob.merge_authenticated(allowlist, "doc-1", envelope, mut window, 100, 10)
+    // Cross-context and cross-type splices rejected.
+    alice.add("second")
+    let envelope2 = must_signed(alice.to_authenticated_merge_json(allowlist, mut alice_sender, alice_seed, 100))
+    assert !bob.merge_authenticated(allowlist, "doc-2", envelope2, mut window, 100, 10)
+    let mv = MVRegister.new("bob")
+    assert !mv.merge_authenticated(allowlist, "doc-1", envelope2, mut window, 100, 10)
+    assert !bob.contains("second")
+    // The rejections did not burn the seq: honest delivery works.
+    assert bob.merge_authenticated(allowlist, "doc-1", envelope2, mut window, 100, 10)
+    assert bob.contains("second")
+    // Tampered payload rejected, state untouched.
+    alice.add("third")
+    let envelope3 = must_signed(alice.to_authenticated_merge_json(allowlist, mut alice_sender, alice_seed, 100))
+    assert !bob.merge_authenticated(allowlist, "doc-1", envelope3.replace("third", "evilx"), mut window, 100, 10)
+    assert !bob.contains("evilx")
+    assert !bob.contains("third")
+    // Forged peer: mallory is not enrolled, even signing honestly
+    // as herself; and mallory signing *as* alice fails the pin.
+    let mallory = ORSet.new("mallory")
+    mallory.add("evil")
+    let mallory_sender = must_sender(MergeSender.try_new("mallory", "doc-1", 1))
+    assert mallory.to_authenticated_merge_json(allowlist, mut mallory_sender, mallory_seed, 100) is .Err(_)
+    let forged = must_signed(sign_envelope_ed25519_v2(mallory_seed, "or_set", "mallory", "doc-1", 1, 100, must_signed(mallory.try_to_json())))
+    assert !bob.merge_authenticated(allowlist, "doc-1", forged, mut window, 100, 10)
+    let impersonated = must_signed(sign_envelope_ed25519_v2(mallory_seed, "or_set", "alice", "doc-1", 99, 100, must_signed(alice.try_to_json())))
+    assert !bob.merge_authenticated(allowlist, "doc-1", impersonated, mut window, 100, 10)
+    assert !bob.contains("evil")
+    assert !bob.contains("third")
+    // Revoked peer fails closed from revocation on.
+    let revoked_list = allowlist.duplicate()
+    assert revoked_list.revoke("alice")
+    assert !bob.merge_authenticated(revoked_list, "doc-1", envelope3, mut window, 100, 10)
+    // Empty allowlist admits nobody, not even a valid envelope.
+    assert !bob.merge_authenticated(PeerAllowlist.new(), "doc-1", envelope3, mut window, 100, 10)
+    assert !bob.contains("third")
+    // Sender-side key binding: alice's identity with mallory's
+    // seed cannot mint, and the seq is not claimed.
+    let wrong_sender = must_sender(MergeSender.try_new("alice", "doc-1", 50))
+    assert alice.to_authenticated_merge_json(allowlist, mut wrong_sender, mallory_seed, 100) is .Err(_)
+    assert wrong_sender.next_seq() == 50
+}
+
+test "authenticated merge all types and lww far future cannot poison" {
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let window = ReplayWindow.new()
+    let g = GCounter.new("alice")
+    g.increment(5)
+    let gb = GCounter.new("bob")
+    assert gb.merge_authenticated(allowlist, "doc-1", must_signed(g.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100)), mut window, 100, 10)
+    assert gb.value() == 5
+    let pn = PNCounter.new("alice")
+    pn.increment(7)
+    pn.decrement(2)
+    let pnb = PNCounter.new("bob")
+    assert pnb.merge_authenticated(allowlist, "doc-1", must_signed(pn.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100)), mut window, 100, 10)
+    assert pnb.value() == 5
+    let mv = MVRegister.new("alice")
+    mv.set("v1")
+    let mvb = MVRegister.new("bob")
+    assert mvb.merge_authenticated(allowlist, "doc-1", must_signed(mv.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100)), mut window, 100, 10)
+    assert mvb.values().len() == 1
+    let text = RgaText.new("alice")
+    assert text.insert(0, "hi")
+    let textb = RgaText.new("bob")
+    assert textb.merge_authenticated(allowlist, "doc-1", must_signed(text.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100)), mut window, 100, 10)
+    assert textb.text() == "hi"
+    // Far-future LWW payload from an allowed peer is rejected at
+    // ingress and never poisons the register.
+    let reg = LWWRegister.new("bob")
+    let evil = LWWRegister.with_value("alice", "poison", 100000)
+    let evil_env = must_signed(evil.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100))
+    assert !reg.merge_authenticated(allowlist, "doc-1", evil_env, mut window, 100, 10)
+    assert !reg.is_set()
+    let honest = LWWRegister.with_value("alice", "real", 110)
+    let honest_env = must_signed(honest.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 110))
+    assert reg.merge_authenticated(allowlist, "doc-1", honest_env, mut window, 100, 10)
+    assert reg.value() == "real"
+    assert !reg.merge_authenticated(allowlist, "doc-1", honest_env, mut window, 100, 10)
+}
+
+test "sealed merge round trip ciphertext hides plaintext replay rejected" {
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let bob_secret = fake_ed25519_seed(120)
+    let sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let alice = ORSet.new("alice")
+    alice.add("secret-keep")
+    let envelope = must_signed(alice.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(200), fake_nonce(1), 100))
+    // Payload is encrypted: neither value nor state JSON is visible.
+    assert !envelope.contains("secret-keep")
+    assert !envelope.contains("or_set\\\"")
+    let bob = ORSet.new("bob")
+    let window = ReplayWindow.new()
+    assert bob.merge_sealed(allowlist, "bob", bob_secret, "doc-1", envelope, mut window, 100, 10)
+    assert bob.contains("secret-keep")
+    // Replay rejected.
+    assert !bob.merge_sealed(allowlist, "bob", bob_secret, "doc-1", envelope, mut window, 100, 10)
+    // LWW sealed round trip with the drift bound intact.
+    let reg = LWWRegister.new("bob")
+    let honest = LWWRegister.with_value("alice", "sealed-real", 110)
+    let reg_env = must_signed(honest.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(201), fake_nonce(20), 110))
+    assert !reg_env.contains("sealed-real")
+    assert reg.merge_sealed(allowlist, "bob", bob_secret, "doc-1", reg_env, mut window, 100, 10)
+    assert reg.value() == "sealed-real"
+    let evil = LWWRegister.with_value("alice", "poison", 100000)
+    let evil_env = must_signed(evil.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(202), fake_nonce(40), 100))
+    assert !reg.merge_sealed(allowlist, "bob", bob_secret, "doc-1", evil_env, mut window, 100, 10)
+    assert reg.value() == "sealed-real"
+}
+
+test "negative sealed tampered ciphertext forged peer wrong recipient rejected" {
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let mallory_seed = fake_ed25519_seed(60)
+    let bob_secret = fake_ed25519_seed(120)
+    let sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let alice = ORSet.new("alice")
+    alice.add("keep")
+    let envelope = must_signed(alice.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(210), fake_nonce(60), 100))
+    let bob = ORSet.new("bob")
+    let window = ReplayWindow.new()
+    // Tampered ciphertext: flip the first hex digit of the
+    // ciphertext field; signature (and AEAD) must reject and the
+    // seq must not burn, so the honest envelope still merges.
+    let parsed = try std.json.decode<SealedEnvelopeV3>(envelope)
+    assert parsed is .Ok(_)
+    let ciphertext = match parsed { .Ok(v) => v.ciphertext.clone(), .Err(_) => "" }
+    assert ciphertext.len() > 32
+    let flipped = if ciphertext[0..1] == "a" { "b${ciphertext[1..ciphertext.len()]}" } else { "a${ciphertext[1..ciphertext.len()]}" }
+    let tampered = envelope.replace(ciphertext, flipped)
+    assert tampered != envelope
+    assert !bob.merge_sealed(allowlist, "bob", bob_secret, "doc-1", tampered, mut window, 100, 10)
+    assert !bob.contains("keep")
+    // Header tamper (recipient re-attribution) rejected.
+    assert !bob.merge_sealed(allowlist, "bob", bob_secret, "doc-1", envelope.replace("\"recipient\":\"bob\"", "\"recipient\":\"alice\""), mut window, 100, 10)
+    // Wrong recipient secret (alice's) and unenrolled secret fail.
+    assert !bob.merge_sealed(allowlist, "bob", fake_ed25519_seed(110), "doc-1", envelope, mut window, 100, 10)
+    assert !bob.merge_sealed(allowlist, "bob", fake_ed25519_seed(130), "doc-1", envelope, mut window, 100, 10)
+    // Wrong context / cross-type splice rejected.
+    assert !bob.merge_sealed(allowlist, "bob", bob_secret, "doc-2", envelope, mut window, 100, 10)
+    let mv = MVRegister.new("bob")
+    assert !mv.merge_sealed(allowlist, "bob", bob_secret, "doc-1", envelope, mut window, 100, 10)
+    assert !bob.contains("keep")
+    // Honest envelope still merges after every rejection above.
+    assert bob.merge_sealed(allowlist, "bob", bob_secret, "doc-1", envelope, mut window, 100, 10)
+    assert bob.contains("keep")
+    // Forged peer: mallory cannot seal as herself (not enrolled)
+    // nor as alice (seed does not derive alice's enrolled key).
+    let mallory = ORSet.new("mallory")
+    mallory.add("evil")
+    let mallory_sender = must_sender(MergeSender.try_new("mallory", "doc-1", 1))
+    assert mallory.to_sealed_merge_json(allowlist, mut mallory_sender, mallory_seed, "bob", fake_ed25519_seed(211), fake_nonce(80), 100) is .Err(_)
+    let impersonator = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    assert alice.to_sealed_merge_json(allowlist, mut impersonator, mallory_seed, "bob", fake_ed25519_seed(212), fake_nonce(90), 100) is .Err(_)
+    // Sealing to an unknown or revoked recipient fails closed.
+    assert alice.to_sealed_merge_json(allowlist, mut sender, alice_seed, "mallory", fake_ed25519_seed(213), fake_nonce(100), 100) is .Err(_)
+    let revoked_list = allowlist.duplicate()
+    assert revoked_list.revoke("bob")
+    assert alice.to_sealed_merge_json(revoked_list, mut sender, alice_seed, "bob", fake_ed25519_seed(214), fake_nonce(110), 100) is .Err(_)
+    // Authenticated (plaintext) envelope spliced into the sealed
+    // path and vice versa: both rejected.
+    let auth_sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let auth_env = must_signed(alice.to_authenticated_merge_json(allowlist, mut auth_sender, alice_seed, 100))
+    let bob2 = ORSet.new("bob")
+    let window2 = ReplayWindow.new()
+    assert !bob2.merge_sealed(allowlist, "bob", bob_secret, "doc-1", auth_env, mut window2, 100, 10)
+    assert !bob2.merge_authenticated(allowlist, "doc-1", envelope, mut window2, 100, 10)
+    assert !bob2.contains("keep")
+}
+
+test "negative sealed nonce ephemeral reuse and zero key material refused" {
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let alice = ORSet.new("alice")
+    alice.add("keep")
+    let first = must_signed(alice.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(220), fake_nonce(120), 100))
+    assert first.len() > 0
+    assert sender.next_seq() == 2
+    assert sender.fingerprint_count() == 1
+    // Exact ephemeral+nonce reuse refused; seq not claimed.
+    assert alice.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(220), fake_nonce(120), 100) is .Err(_)
+    assert sender.next_seq() == 2
+    // Persistence: a restored sender still refuses the reuse and
+    // keeps minting fresh sequence numbers.
+    let restored = must_sender(MergeSender.from_json(must_signed(sender.try_to_json())))
+    assert restored.next_seq() == 2
+    assert alice.to_sealed_merge_json(allowlist, mut restored, alice_seed, "bob", fake_ed25519_seed(220), fake_nonce(120), 100) is .Err(_)
+    let second = must_signed(alice.to_sealed_merge_json(allowlist, mut restored, alice_seed, "bob", fake_ed25519_seed(221), fake_nonce(140), 100))
+    assert second != first
+    assert restored.next_seq() == 3
+    // All-zero ephemeral seed / nonce / signing seed refused, and
+    // ephemeral seed equal to the signing seed refused.
+    let zero_seed: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let zero_nonce: [u8; 12] = [0,0,0,0,0,0,0,0,0,0,0,0]
+    assert alice.to_sealed_merge_json(allowlist, mut restored, alice_seed, "bob", zero_seed, fake_nonce(160), 100) is .Err(_)
+    assert alice.to_sealed_merge_json(allowlist, mut restored, alice_seed, "bob", fake_ed25519_seed(222), zero_nonce, 100) is .Err(_)
+    assert alice.to_sealed_merge_json(allowlist, mut restored, alice_seed, "bob", alice_seed, fake_nonce(180), 100) is .Err(_)
+    assert alice.to_authenticated_merge_json(allowlist, mut restored, zero_seed, 100) is .Err(_)
+    // Crafted sender state fails closed.
+    assert MergeSender.from_json("{\"version\":1,\"kind\":\"merge_sender\",\"sender\":\"alice\",\"context\":\"doc-1\",\"next_seq\":0,\"fingerprints\":[]}") is .Err(_)
+    assert MergeSender.from_json("{\"version\":1,\"kind\":\"merge_sender\",\"sender\":\"alice\",\"context\":\"doc-1\",\"next_seq\":2,\"fingerprints\":[\"abcd\"]}") is .Err(_)
+    let fp = repeated_zero(64)
+    assert MergeSender.from_json("{\"version\":1,\"kind\":\"merge_sender\",\"sender\":\"alice\",\"context\":\"doc-1\",\"next_seq\":2,\"fingerprints\":[\"${fp}\",\"${fp}\"]}") is .Err(_)
+    assert MergeSender.try_new("alice", "", 1) is .Err(_)
+    assert MergeSender.try_new("alice", "doc-1", 0) is .Err(_)
+}

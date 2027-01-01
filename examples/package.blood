@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_crdt; not part of the library.
 Package {
     name: "bloodstack_crdt_example"
-    version: "0.1.0"
+    version: "0.1.2"
     entry: "bloodstack_crdt.main"
     caps: [.Stdio]
     deps: [

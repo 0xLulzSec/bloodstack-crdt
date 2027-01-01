@@ -1,7 +1,7 @@
 /// Conflict-free replicated data types in pure Blood: G-Counter, PN-Counter, LWW-Register, OR-Set, and RGA text, with JSON state exchange.
 Package {
     name: "bloodstack_crdt"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     deps: []
 }

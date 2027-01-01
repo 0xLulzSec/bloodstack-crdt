@@ -7,6 +7,30 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Added
 
+- Authenticated + sealed merge, eliminating the no-registry and
+  no-encryption limits. `PeerAllowlist` enrols per-peer Ed25519
+  signing + X25519 encryption keys fail-closed (empty admits
+  nobody, unknown/revoked peers rejected before decode, one key
+  per peer, rotation requires a greater epoch, revocation
+  tombstones, validated persistence). `MergeSender` mints
+  per-(context, sender) sequence numbers exactly once and
+  remembers sealed (ephemeral, nonce) fingerprints, refusing
+  reuse or eviction. Every type gains
+  `to_authenticated_merge_json` / `merge_authenticated`
+  (allowlist-verified Ed25519 v2) and `to_sealed_merge_json` /
+  `merge_sealed` (encrypt-then-sign X25519 + HKDF-SHA256 +
+  ChaCha20-Poly1305 AEAD + Ed25519 over header+ciphertext),
+  merging atomically only after allowlist, signature, skew,
+  AEAD, decode, and sender-binding checks, with the replay seq
+  recorded last so forged/tampered/far-future envelopes burn
+  nothing. All-zero or mismatched key material fails closed.
+  Six adversarial tests (forged/revoked peer, tampered
+  ciphertext, replay, nonce reuse, crafted registry/sender)
+  pin the behaviour (109 tests). Workspace repinned to Blood
+  0.0.29 / main `cb34df5` (v0.1.2, pinned CI checkout kept).
+
+### Added
+
 - Clock-skew ingress guard and signed-envelope v2, eliminating
   the far-future LWW legacy-merge and same-context envelope
   replay limits. `LwwIngressGuard` carries a configured
@@ -22,6 +46,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   envelopes do not burn sequence numbers, legacy v1 envelopes
   rejected on the v2 path). Six adversarial tests pin the
   boundaries (103 tests).
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
 
 ## [0.1.1] - 2027-01-01
 

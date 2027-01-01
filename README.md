@@ -491,10 +491,10 @@ give per-replica authenticity.
 **Per-replica (Ed25519).** Each replica holds its own seed
 (`[u8; 32]`, caller-managed secret, CSPRNG-generated); verifiers
 pin the replica's public key —
-`ed25519_public_key_hex(seed)`, 64 lowercase hex chars — in their own registry against the replica id. This
-package maintains no registry, enrolment, rotation, or
-revocation, and envelopes carry no public key to trust on first
-use:
+`ed25519_public_key_hex(seed)`, 64 lowercase hex chars — against
+the replica id, either in their own registry or in this package's
+`PeerAllowlist` (next section). Envelopes carry no public key to
+trust on first use:
 
 ```blood
 let wire = cart.to_signed_json_ed25519(phone_seed, "cart-1")
@@ -514,7 +514,8 @@ cannot be spliced into each other's path, and verification
 refuses small-order/non-canonical public keys and signature
 points and `S >= L`. Rotate by pinning the new public key and
 re-signing; old envelopes then fail closed. Signed transport
-authenticates origin, it does not encrypt state.
+authenticates origin, it does not encrypt state — the sealed
+form below does both.
 
 **Envelope v2 (replay window + clock-skew bound).** The v2 forms
 add a per-(context, sender) sequence number and an issue time,
@@ -542,6 +543,68 @@ every successful verify — an unpersisted window cannot reject
 replays from before a restart. Legacy v1 envelopes carry no
 seq/issued_at metadata and are rejected by every v2 verify path.
 
+**Authenticated + sealed merge (allowlist, AEAD).** The merge
+entry points that enforce *who may merge at all*:
+`PeerAllowlist` enrols each peer's Ed25519 signing key and
+X25519 encryption key (`ed25519_public_key_hex(seed)` /
+`x25519_public_key_hex(secret)`), fail-closed — an empty
+allowlist admits nobody, unknown or revoked peers are rejected
+before any payload is decoded, one key may be enrolled to
+exactly one peer, rotation (`rotate`) requires a strictly
+greater epoch, and `revoke` leaves a tombstone so the keys
+cannot be re-enrolled under another id. Persist the allowlist
+(`to_json` / `from_json`, validated on restore) with the same
+integrity protection as the keys it pins: whoever can rewrite
+it can enrol themselves, and first-trust enrolment stays out of
+band with the caller.
+
+Sending state is minted through a persisted `MergeSender`
+(one per context+sender): it claims each sequence number
+exactly once and remembers every sealed (ephemeral key, nonce)
+pair, refusing reuse and refusing to evict when full. Persist
+it after every send, like the `ReplayWindow` after every
+receive.
+
+```blood
+let allowlist = PeerAllowlist.new()
+allowlist.add("alice", ed25519_public_key_hex(alice_seed),
+    x25519_public_key_hex(alice_secret), 1)
+allowlist.add("bob", ed25519_public_key_hex(bob_seed),
+    x25519_public_key_hex(bob_secret), 1)
+let sender = MergeSender.try_new("alice", "cart-1", 1)  // persist me
+let wire = cart.to_sealed_merge_json(allowlist, mut sender,
+    alice_seed, "bob", ephemeral_seed, nonce, now)
+let merged = bob_cart.merge_sealed(allowlist, "bob", bob_secret,
+    "cart-1", wire_json, mut window, now, max_skew)     // bool, atomic
+```
+
+Every type has `to_authenticated_merge_json` /
+`merge_authenticated` (Ed25519 v2 envelope verified against the
+allowlist; plaintext payload) and `to_sealed_merge_json` /
+`merge_sealed` (encrypt-then-sign: X25519 ephemeral-static
+agreement, HKDF-SHA256 bound to kind/sender/recipient/context/
+seq, ChaCha20-Poly1305 with the canonical header as AAD, then
+an Ed25519 signature over header+ciphertext). Receivers check
+the allowlist, then the signature, then the `issued_at` skew
+bound, then (sealed) open the AEAD, then decode and bind the
+state replica/writer to the sender — LWW payload timestamps
+are drift-bounded too — and only then record the replay seq
+and merge. Any rejection (forged or revoked peer, tampered
+ciphertext, wrong recipient secret, far-future write, replay,
+cross-context or cross-type splice) returns `false` with local
+state untouched and no sequence number burned. Key management
+fails closed: all-zero seeds/secrets/nonces are refused, the
+ephemeral seed must differ from the signing seed and be fresh
+CSPRNG output per envelope (this package generates no key
+material and holds no Random cap), a sender seed must derive
+exactly its enrolled signing key, and a recipient secret must
+derive exactly its enrolled encryption key. Generic forms:
+`sign_authenticated_envelope` / `verify_authenticated_envelope`
+and `seal_envelope` / `open_sealed_envelope`; the typed merge
+forms are preferred because they decode, bind, and merge
+atomically. Relayed contents remain the sender's assertion,
+not each contained dot's origin.
+
 ## Scope and limits
 
 Delta sync ships what changed since an ack, but a frontier delta
@@ -551,16 +614,17 @@ state until frontier-gated GC compacts them into ranges.
 Values are strings and counters — compose richer documents from
 several CRDTs, one per field, merging each on its own. The RGA is a
 basic character sequence: no rich-text attributes, no undo. The
-unsigned paths have no authentication, and no path encrypts
+unsigned paths have no authentication and do not encrypt
 state: a peer that can write valid state can still write *wrong*
 state (the drift bound and size limits bound the damage, they do
 not authenticate the writer) — crafted GC ranges,
 pre-tombstoned future dots, spoofed LWW writers, and lying ack
 frontiers are all accepted as valid unsigned state. Use the
-signed envelopes above (shared-key HMAC, or per-replica Ed25519
-with a trusted key registry) when the transport cannot already
-authenticate the sender; merge itself still trusts whatever
-state it is handed. Replayed or empty merges, absent removes,
+signed envelopes above (shared-key HMAC, per-replica Ed25519,
+or the allowlisted authenticated/sealed merge forms, which
+also encrypt) when the transport cannot already authenticate
+the sender; plain `merge` itself still trusts whatever state
+it is handed. Replayed or empty merges, absent removes,
 and empty-frontier GC are no-ops that skip cloning the state, so
 replay cost does not scale with document size.
 

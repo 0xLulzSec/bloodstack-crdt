@@ -56,7 +56,7 @@ cp -r "$PWD" "$TMP/ws/bloodstack-crdt"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-crdt"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'

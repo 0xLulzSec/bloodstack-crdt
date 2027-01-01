@@ -5630,3 +5630,1060 @@ pub fn Membership.ack_signed_ed25519_v2(mut m: Membership, public_key_hex: str, 
     let f = match frontier { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
     m.ack_in_round(expected_sender, f, now, m.ack_round)
 }
+
+// ---------- authenticated + sealed merge (allowlist, AEAD) ----------
+//
+// Closes the two remaining transport limits of the signed paths:
+// (1) there was no peer registry -- every verify took a caller-pinned
+// key, so "which peers may merge at all" lived outside the package
+// and a forged peer was only stopped if the caller wired the peek /
+// pin / verify dance correctly; and (2) no path encrypted state, so
+// signed payloads were world-readable in transit and at rest.
+//
+// PeerAllowlist is that registry, fail-closed: an empty allowlist
+// admits nobody, unknown or revoked peers are rejected before any
+// payload is decoded or merged, one signing/encryption key may be
+// enrolled to exactly one peer (a second enrolment of the same key
+// under another id is refused, so a key cannot be re-attributed),
+// and rotation requires a strictly greater epoch. The allowlist
+// itself is caller-owned trusted state: persist it with the same
+// integrity protection as the keys it pins, because this package
+// cannot authenticate its own registry -- whoever can rewrite the
+// allowlist can enrol themselves. Enrolment (how a peer's keys are
+// first trusted) likewise stays with the caller, out of band;
+// envelopes still carry no key to trust on first use.
+//
+// MergeSender is the sending-side counterpart of ReplayWindow: it
+// mints the per-(context, sender) sequence numbers and remembers
+// every (ephemeral key, nonce) pair it has sealed with, refusing
+// reuse and refusing to evict when its memory is full. Persist it
+// after every send, exactly like the replay window after every
+// receive; an unpersisted sender restored from an old snapshot can
+// re-mint a seq (rejected by receivers' windows) or reuse an
+// ephemeral/nonce pair (the catastrophic AEAD failure), so
+// persistence is part of the contract, not an optimisation.
+//
+// Sealed envelopes are encrypt-then-sign: X25519 ephemeral-static
+// key agreement, HKDF-SHA256 bound to kind/sender/recipient/
+// context/seq, ChaCha20-Poly1305 (std.crypto) with the canonical
+// header as AAD, then an Ed25519 signature over header+ciphertext.
+// Receivers check the allowlist first, then the signature, then
+// the issued_at skew bound, then open the AEAD, then decode and
+// bind the state to the sender, and only then record the replay
+// seq and merge -- a forged, tampered, far-future, or undecodable
+// envelope merges nothing and burns no sequence number. Merge is
+// atomic: on any rejection the local state is untouched.
+//
+// Key management is fail-closed throughout: all-zero seeds/secrets/
+// nonces are refused (the caller forgot the CSPRNG), the ephemeral
+// seed must differ from the signing seed, a recipient secret must
+// derive exactly the encryption key enrolled for that recipient,
+// and a sender seed must derive exactly the signing key enrolled
+// for that sender. Seeds, ephemeral seeds, and recipient secrets
+// are caller-managed CSPRNG secrets, single-purpose and (for
+// ephemeral seeds) single-use; this package has no Random cap and
+// deliberately does not generate key material itself.
+
+/// Hard cap on enrolled peers; a full allowlist refuses new peers
+/// rather than evicting (eviction would silently un-revoke).
+pub fn max_allowlist_peers() -> u64 { 4096 }
+/// Hard cap on remembered (ephemeral, nonce) fingerprints per
+/// MergeSender; full means rotate to a fresh sender incarnation.
+pub fn max_merge_sender_fingerprints() -> u64 { 8192 }
+
+@derive(std.Json)
+pub struct PeerEntry {
+    peer: str
+    signing_key: str
+    encryption_key: str
+    epoch: u64
+    revoked: bool
+}
+
+/// The peer registry for authenticated/sealed merge. See the
+/// section header: empty admits nobody, keys are unique per peer,
+/// rotation needs a greater epoch, revocation is a tombstone.
+@derive(std.Json)
+pub struct PeerAllowlist {
+    version: u64
+    kind: str
+    entries: Vec<PeerEntry>
+}
+
+fn arr32_from_vec(bytes: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 || i >= bytes.len() { break }
+        out[i] = bytes[i]
+        i = i + 1
+    }
+    out
+}
+
+fn vec_from_arr32(bytes: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in bytes { out.push(b) }
+    out
+}
+
+fn all_zero_bytes(bytes: Vec<u8>) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+/// An X25519 public key is admissible only if a test agreement
+/// with it yields a non-zero shared secret: small-order points
+/// (which force a predictable secret) fail closed here at
+/// enrolment time instead of at first seal/open.
+fn x25519_public_key_valid(public_key_hex: str) -> bool {
+    let decoded = hex_decode_strict(public_key_hex, 32)
+    if decoded is .Err(_) { return false }
+    let public_key = match decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if all_zero_bytes(public_key.clone()) { return false }
+    let probe_secret: [u8; 32] = [42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42]
+    let shared = try std.crypto.x25519_shared(probe_secret, arr32_from_vec(public_key))
+    if shared is .Err(_) { return false }
+    let secret = match shared { .Ok(v) => vec_from_arr32(v), .Err(_) => Vec.new<u8>() }
+    !all_zero_bytes(secret)
+}
+
+fn signing_key_valid(public_key_hex: str) -> bool {
+    let decoded = hex_decode_strict(public_key_hex, 32)
+    if decoded is .Err(_) { return false }
+    let public_key = match decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    ed25519_point_valid(public_key)
+}
+
+/// The X25519 public key for a recipient secret, as 64 lowercase
+/// hex chars -- the value enrolled in the allowlist. Deriving it
+/// here keeps secret handling in one place, mirroring
+/// ed25519_public_key_hex.
+pub fn x25519_public_key_hex(secret: [u8; 32]) -> str {
+    let public = std.crypto.x25519_public(secret)
+    match bytes_to_hex(vec_from_arr32(public)) { .Ok(v) => v.clone(), .Err(_) => "" }
+}
+
+pub fn PeerAllowlist.new() -> PeerAllowlist {
+    PeerAllowlist {
+        version: 1,
+        kind: "peer_allowlist".clone(),
+        entries: Vec.new<PeerEntry>(),
+    }
+}
+
+pub fn PeerAllowlist.peer_count(a: PeerAllowlist) -> u64 { a.entries.len() }
+
+fn peer_entry_index(a: PeerAllowlist, peer: str) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= a.entries.len() { break }
+        if a.entries[i].peer == peer { return i }
+        i = i + 1
+    }
+    a.entries.len()
+}
+
+fn peer_entry_clone(e: PeerEntry) -> PeerEntry {
+    PeerEntry {
+        peer: e.peer.clone(),
+        signing_key: e.signing_key.clone(),
+        encryption_key: e.encryption_key.clone(),
+        epoch: e.epoch,
+        revoked: e.revoked,
+    }
+}
+
+pub fn PeerAllowlist.duplicate(a: PeerAllowlist) -> PeerAllowlist {
+    let entries = Vec.new<PeerEntry>()
+    for e in a.entries { entries.push(peer_entry_clone(e)) }
+    PeerAllowlist {
+        version: 1,
+        kind: "peer_allowlist".clone(),
+        entries: entries,
+    }
+}
+
+/// True only for an enrolled, non-revoked peer. Unknown peers,
+/// revoked peers, and an empty allowlist all answer false.
+pub fn PeerAllowlist.is_allowed(a: PeerAllowlist, peer: str) -> bool {
+    let idx = peer_entry_index(a, peer)
+    if idx >= a.entries.len() { return false }
+    !a.entries[idx].revoked
+}
+
+pub fn PeerAllowlist.epoch_of(a: PeerAllowlist, peer: str) -> u64 {
+    let idx = peer_entry_index(a, peer)
+    if idx >= a.entries.len() { return 0 }
+    a.entries[idx].epoch
+}
+
+fn peer_keys_admissible(a: PeerAllowlist, peer: str, signing_key: str, encryption_key: str) -> bool {
+    if !signing_key_valid(signing_key) { return false }
+    // Cross-protocol key reuse (one key as both Ed25519 and
+    // X25519 identity) is refused even for the same peer.
+    if signing_key == encryption_key { return false }
+    if !encryption_key.is_empty() && !x25519_public_key_valid(encryption_key) {
+        return false
+    }
+    // One key, one peer: the same signing or encryption key under
+    // a second id would let one holder speak as two replicas.
+    for e in a.entries {
+        if e.peer == peer { continue }
+        if e.signing_key == signing_key { return false }
+        if !encryption_key.is_empty() && e.encryption_key == encryption_key {
+            return false
+        }
+        if e.signing_key == encryption_key && !encryption_key.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// Enrol a peer. False -- nothing recorded -- for an invalid peer
+/// id, a malformed/small-order signing or encryption key, a key
+/// already enrolled to another peer, a duplicate peer (use
+/// rotate), a sentinel epoch, or a full allowlist. An empty
+/// encryption_key enrols an authenticated-only peer: sealed merge
+/// to or from it fails closed until keys are rotated in.
+pub fn PeerAllowlist.add(mut a: PeerAllowlist, peer: str, signing_key: str, encryption_key: str, epoch: u64) -> bool {
+    if !is_valid_replica_id(peer) || is_sentinel_u64(epoch) { return false }
+    if a.entries.len() >= max_allowlist_peers() { return false }
+    if peer_entry_index(a, peer) < a.entries.len() { return false }
+    if !peer_keys_admissible(a, peer, signing_key, encryption_key) { return false }
+    a.entries.push(PeerEntry {
+        peer: peer.clone(),
+        signing_key: signing_key.clone(),
+        encryption_key: encryption_key.clone(),
+        epoch: epoch,
+        revoked: false,
+    })
+    true
+}
+
+/// Rotate a peer's keys. Requires a strictly greater epoch than
+/// the enrolled one, so a replayed old enrolment cannot roll keys
+/// back; rotating a revoked peer with a greater epoch is the
+/// explicit re-enrolment path and clears the tombstone. False --
+/// entry untouched -- otherwise.
+pub fn PeerAllowlist.rotate(mut a: PeerAllowlist, peer: str, signing_key: str, encryption_key: str, epoch: u64) -> bool {
+    if is_sentinel_u64(epoch) { return false }
+    let idx = peer_entry_index(a, peer)
+    if idx >= a.entries.len() { return false }
+    if epoch <= a.entries[idx].epoch { return false }
+    if !peer_keys_admissible(a, peer, signing_key, encryption_key) { return false }
+    a.entries[idx].signing_key = signing_key.clone()
+    a.entries[idx].encryption_key = encryption_key.clone()
+    a.entries[idx].epoch = epoch
+    a.entries[idx].revoked = false
+    true
+}
+
+/// Revoke a peer: the tombstone stays enrolled so its keys cannot
+/// be re-enrolled under another id and its envelopes fail closed
+/// from this point. False for an unknown or already-revoked peer.
+pub fn PeerAllowlist.revoke(mut a: PeerAllowlist, peer: str) -> bool {
+    let idx = peer_entry_index(a, peer)
+    if idx >= a.entries.len() { return false }
+    if a.entries[idx].revoked { return false }
+    a.entries[idx].revoked = true
+    true
+}
+
+pub fn PeerAllowlist.to_json(a: PeerAllowlist) -> str {
+    std.json.encode(a.duplicate())
+}
+
+pub fn PeerAllowlist.try_to_json(a: PeerAllowlist) -> Result<str, str> {
+    if a.entries.len() > max_allowlist_peers() {
+        return .Err("peer allowlist over peer cap")
+    }
+    checked_json(a.to_json())
+}
+
+/// Restore a persisted allowlist. Crafted state fails closed:
+/// duplicate peers, a key enrolled to two peers, malformed or
+/// small-order keys, sentinel epochs, and over-cap entries are
+/// all rejected -- a tampered registry must not silently widen
+/// who may merge.
+pub fn PeerAllowlist.from_json(json: str) -> Result<PeerAllowlist, str> {
+    if json_too_large(json) { return .Err("peer_allowlist JSON too large") }
+    let parsed = try std.json.decode<PeerAllowlist>(json)
+    if parsed is .Err(_) { return .Err("invalid peer_allowlist JSON") }
+    let a = match parsed { .Ok(v) => v, .Err(_) => PeerAllowlist.new() }
+    if a.version != 1 || a.kind != "peer_allowlist" {
+        return .Err("unsupported peer_allowlist version or kind")
+    }
+    if a.entries.len() > max_allowlist_peers() {
+        return .Err("peer allowlist over peer cap")
+    }
+    let rebuilt = PeerAllowlist.new()
+    for e in a.entries {
+        if !rebuilt.add(e.peer, e.signing_key, e.encryption_key, e.epoch) {
+            return .Err("peer allowlist entry invalid")
+        }
+        if e.revoked {
+            let _ = rebuilt.revoke(e.peer)
+        }
+    }
+    .Ok(rebuilt)
+}
+
+/// Sending-side merge state: mints sequence numbers for one
+/// (context, sender) and remembers sealed (ephemeral, nonce)
+/// fingerprints. Persist after every send; see the section header.
+@derive(std.Json)
+pub struct MergeSender {
+    version: u64
+    kind: str
+    sender: str
+    context: str
+    next_seq: u64
+    fingerprints: Vec<str>
+}
+
+pub fn MergeSender.try_new(sender: str, context: str, first_seq: u64) -> Result<MergeSender, str> {
+    if !is_valid_replica_id(sender) { return .Err("merge sender invalid") }
+    if !valid_envelope_context(context) { return .Err("merge sender context invalid") }
+    if first_seq == 0 || is_sentinel_u64(first_seq) {
+        return .Err("merge sender first seq invalid")
+    }
+    .Ok(MergeSender {
+        version: 1,
+        kind: "merge_sender".clone(),
+        sender: sender.clone(),
+        context: context.clone(),
+        next_seq: first_seq,
+        fingerprints: Vec.new<str>(),
+    })
+}
+
+pub fn MergeSender.sender(s: MergeSender) -> str { s.sender.clone() }
+pub fn MergeSender.context(s: MergeSender) -> str { s.context.clone() }
+pub fn MergeSender.next_seq(s: MergeSender) -> u64 { s.next_seq }
+pub fn MergeSender.fingerprint_count(s: MergeSender) -> u64 { s.fingerprints.len() }
+
+pub fn MergeSender.duplicate(s: MergeSender) -> MergeSender {
+    let fingerprints = Vec.new<str>()
+    for f in s.fingerprints { fingerprints.push(f.clone()) }
+    MergeSender {
+        version: 1,
+        kind: "merge_sender".clone(),
+        sender: s.sender.clone(),
+        context: s.context.clone(),
+        next_seq: s.next_seq,
+        fingerprints: fingerprints,
+    }
+}
+
+fn merge_sender_fingerprint(ephemeral_key: Vec<u8>, nonce: Vec<u8>) -> Result<str, str> {
+    let input = Vec.new<u8>()
+    for b in std.bytes.of_str("bloodstack-crdt-sealed-fingerprint-v3") { input.push(b) }
+    input.push(0)
+    for b in ephemeral_key { input.push(b) }
+    input.push(0)
+    for b in nonce { input.push(b) }
+    bytes_to_hex(vec_from_arr32(std.crypto.sha256(input)))
+}
+
+fn merge_sender_fingerprint_seen(s: MergeSender, fingerprint: str) -> bool {
+    for f in s.fingerprints { if f == fingerprint { return true } }
+    false
+}
+
+/// Claim the next sequence number (and, for sealed sends, the
+/// ephemeral/nonce fingerprint) exactly once. False -- nothing
+/// claimed -- when the sender is exhausted, the fingerprint was
+/// already used (nonce reuse refused, never warned), or the
+/// fingerprint memory is full (no eviction: evicting would reopen
+/// reuse). An empty fingerprint claims a sequence number only.
+fn merge_sender_claim(mut s: MergeSender, fingerprint: str) -> bool {
+    if s.next_seq == 0 || is_sentinel_u64(s.next_seq) { return false }
+    if !fingerprint.is_empty() {
+        if merge_sender_fingerprint_seen(s, fingerprint) { return false }
+        if s.fingerprints.len() >= max_merge_sender_fingerprints() { return false }
+    }
+    if !fingerprint.is_empty() { s.fingerprints.push(fingerprint.clone()) }
+    s.next_seq = s.next_seq + 1
+    true
+}
+
+pub fn MergeSender.to_json(s: MergeSender) -> str {
+    std.json.encode(s.duplicate())
+}
+
+pub fn MergeSender.try_to_json(s: MergeSender) -> Result<str, str> {
+    if s.fingerprints.len() > max_merge_sender_fingerprints() {
+        return .Err("merge sender over fingerprint cap")
+    }
+    checked_json(s.to_json())
+}
+
+/// Restore a persisted sender. Crafted state fails closed:
+/// invalid sender/context, seq 0 or past the exhaustion sentinel,
+/// malformed or duplicate fingerprints, and over-cap memory are
+/// all rejected. next_seq == MAX-1 is the exhausted marker a
+/// sender that minted MAX-2 persists; it restores but can never
+/// claim again.
+pub fn MergeSender.from_json(json: str) -> Result<MergeSender, str> {
+    if json_too_large(json) { return .Err("merge_sender JSON too large") }
+    let parsed = try std.json.decode<MergeSender>(json)
+    if parsed is .Err(_) { return .Err("invalid merge_sender JSON") }
+    let s = match parsed { .Ok(v) => v, .Err(_) => MergeSender { version: 0, kind: "".clone(), sender: "".clone(), context: "".clone(), next_seq: 0, fingerprints: Vec.new<str>() } }
+    if s.version != 1 || s.kind != "merge_sender" {
+        return .Err("unsupported merge_sender version or kind")
+    }
+    if !is_valid_replica_id(s.sender) || !valid_envelope_context(s.context) {
+        return .Err("merge sender identity invalid")
+    }
+    if s.next_seq == 0 || s.next_seq > std.u64.MAX - 1 {
+        return .Err("merge sender seq invalid")
+    }
+    if s.fingerprints.len() > max_merge_sender_fingerprints() {
+        return .Err("merge sender over fingerprint cap")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= s.fingerprints.len() { break }
+        if hex_decode_strict(s.fingerprints[i], 32) is .Err(_) {
+            return .Err("merge sender fingerprint invalid")
+        }
+        let j = i + 1
+        loop {
+            if j >= s.fingerprints.len() { break }
+            if s.fingerprints[j] == s.fingerprints[i] {
+                return .Err("merge sender fingerprint duplicate")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .Ok(s.duplicate())
+}
+
+struct AuthenticatedPayload {
+    sender: str
+    seq: u64
+    payload: str
+}
+
+fn authenticated_payload_empty() -> AuthenticatedPayload {
+    AuthenticatedPayload { sender: "".clone(), seq: 0, payload: "".clone() }
+}
+
+/// Verify an Ed25519 v2 envelope against the allowlist entry for
+/// its claimed sender. The allowlist is consulted before the
+/// signature, and unknown/revoked peers and bad signatures share
+/// one error so the path is not an allowlist-enumeration oracle.
+/// Records nothing: the caller decodes and binds the payload
+/// first, then records the seq, so an undecodable envelope from
+/// an allowed peer does not burn its sequence number either.
+fn verify_authenticated_payload(allowlist: PeerAllowlist, expected_kind: str, expected_context: str, envelope_json: str, now: u64, max_skew: u64) -> Result<AuthenticatedPayload, str> {
+    if is_sentinel_u64(now) || is_sentinel_u64(max_skew) {
+        return .Err("envelope clock or skew exhausted")
+    }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<Ed25519EnvelopeV2>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => Ed25519EnvelopeV2 { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), context: "".clone(), seq: 0, issued_at: 0, payload: "".clone(), signature: "".clone() } }
+    if e.version != 2 || e.alg != "ed25519" {
+        return .Err("unsupported envelope version or alg")
+    }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if !is_valid_replica_id(e.sender) || !valid_envelope_context(e.context)
+        || !envelope_v2_metadata_valid(e.seq, e.issued_at)
+        || json_too_large(e.payload) {
+        return .Err("envelope field invalid")
+    }
+    let idx = peer_entry_index(allowlist, e.sender)
+    if idx >= allowlist.entries.len() || allowlist.entries[idx].revoked {
+        return .Err("authenticated merge rejected")
+    }
+    let public_decoded = hex_decode_strict(allowlist.entries[idx].signing_key, 32)
+    if public_decoded is .Err(_) { return .Err("authenticated merge rejected") }
+    let public_key = match public_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_point_valid(public_key.clone()) {
+        return .Err("authenticated merge rejected")
+    }
+    let sig_decoded = hex_decode_strict(e.signature, 64)
+    if sig_decoded is .Err(_) { return .Err("authenticated merge rejected") }
+    let sig = match sig_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_signature_canonical(sig.clone()) {
+        return .Err("authenticated merge rejected")
+    }
+    let input = ed25519_v2_signing_input(e.kind, e.sender, e.context, e.seq, e.issued_at, e.payload)
+    if !(std.crypto.ed25519_verify_bytes(arr32_from_vec(public_key), std.bytes.of_str(input), sig) is .Valid) {
+        return .Err("authenticated merge rejected")
+    }
+    if !lww_timestamp_within_drift(e.issued_at, now, max_skew) {
+        return .Err("envelope issued_at beyond skew bound")
+    }
+    .Ok(AuthenticatedPayload {
+        sender: e.sender.clone(),
+        seq: e.seq,
+        payload: e.payload.clone(),
+    })
+}
+
+/// Sign `payload` for authenticated merge: the sender must be
+/// enrolled (not revoked) and the seed must derive exactly the
+/// enrolled signing key, so a stolen seed for another peer -- or
+/// an unenrolled identity -- cannot mint envelopes this package
+/// will later accept. The sequence number is claimed from
+/// `sender_state` exactly once; persist it after every send.
+pub fn sign_authenticated_envelope(allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], kind: str, issued_at: u64, payload: str) -> Result<str, str> {
+    if all_zero_bytes(vec_from_arr32(seed)) {
+        return .Err("signing seed must not be all zero")
+    }
+    let idx = peer_entry_index(allowlist, sender_state.sender)
+    if idx >= allowlist.entries.len() || allowlist.entries[idx].revoked {
+        return .Err("authenticated merge rejected")
+    }
+    if ed25519_public_key_hex(seed) != allowlist.entries[idx].signing_key {
+        return .Err("authenticated merge rejected")
+    }
+    if is_sentinel_u64(issued_at) { return .Err("envelope issued_at invalid") }
+    let seq = sender_state.next_seq
+    let envelope = sign_envelope_ed25519_v2(seed, kind, sender_state.sender, sender_state.context, seq, issued_at, payload)
+    if envelope is .Err(e) { return .Err(e.clone()) }
+    if !merge_sender_claim(mut sender_state, "") {
+        return .Err("merge sender exhausted")
+    }
+    envelope
+}
+
+/// Verify an authenticated envelope against the allowlist and
+/// record its seq in `window`, returning the payload. Typed
+/// merge_* forms are preferred: they additionally decode, bind
+/// the state to the sender, and merge atomically, recording the
+/// seq only after the payload proves decodable.
+pub fn verify_authenticated_envelope(allowlist: PeerAllowlist, expected_kind: str, expected_context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<str, str> {
+    let verified = verify_authenticated_payload(allowlist, expected_kind, expected_context, envelope_json, now, max_skew)
+    if verified is .Err(e) { return .Err(e.clone()) }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    if !window.check_and_record(expected_context, auth.sender, auth.seq) {
+        return .Err("envelope replay or outside replay window")
+    }
+    .Ok(auth.payload.clone())
+}
+
+// ---------- sealed merge envelope (X25519 + HKDF + AEAD + Ed25519) ----------
+
+@derive(std.Json)
+pub struct SealedEnvelopeV3 {
+    version: u64
+    alg: str
+    kind: str
+    sender: str
+    recipient: str
+    context: str
+    seq: u64
+    issued_at: u64
+    ephemeral_key: str
+    nonce: str
+    ciphertext: str
+    signature: str
+}
+
+fn sealed_alg() -> str { "x25519-hkdf-sha256-chacha20poly1305-ed25519".clone() }
+
+fn sealed_header(kind: str, sender: str, recipient: str, context: str, seq: u64, issued_at: u64, ephemeral_key: str, nonce: str) -> str {
+    "bloodstack-crdt-sealed-v3\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${recipient.len()}:${recipient}\u{0}${context.len()}:${context}\u{0}${seq}\u{0}${issued_at}\u{0}${ephemeral_key.len()}:${ephemeral_key}\u{0}${nonce.len()}:${nonce}"
+}
+
+fn sealed_signing_input(kind: str, sender: str, recipient: str, context: str, seq: u64, issued_at: u64, ephemeral_key: str, nonce: str, ciphertext: str) -> str {
+    let header = sealed_header(kind, sender, recipient, context, seq, issued_at, ephemeral_key, nonce)
+    "${header}\u{0}${ciphertext.len()}:${ciphertext}"
+}
+
+fn sealed_derive_key(shared: Vec<u8>, ephemeral_key: Vec<u8>, recipient_key: Vec<u8>, kind: str, sender: str, recipient: str, context: str, seq: u64) -> Result<[u8; 32], str> {
+    let salt_input = Vec.new<u8>()
+    for b in ephemeral_key { salt_input.push(b) }
+    salt_input.push(0)
+    for b in recipient_key { salt_input.push(b) }
+    let salt = vec_from_arr32(std.crypto.sha256(salt_input))
+    let prk = std.crypto.hkdf_sha256_extract(salt, shared)
+    let info = "bloodstack-crdt-sealed-v3-key\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${recipient.len()}:${recipient}\u{0}${context.len()}:${context}\u{0}${seq}"
+    let expanded = try std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(info), 32)
+    if expanded is .Err(_) { return .Err("sealed key derivation failed") }
+    let key = match expanded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if key.len() != 32 || all_zero_bytes(key.clone()) {
+        return .Err("sealed key derivation failed")
+    }
+    .Ok(arr32_from_vec(key))
+}
+
+fn hex_decode_any(s: str, max_len: u64) -> Result<Vec<u8>, str> {
+    if s.len() % 2 != 0 || s.len() / 2 > max_len {
+        return .Err("hex length invalid")
+    }
+    hex_decode_strict(s, s.len() / 2)
+}
+
+fn bytes_vec_to_str(bytes: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    for b in bytes { buf.push_byte(b) }
+    let parsed = try buf.to_str()
+    match parsed { .Ok(v) => .Ok(v.clone()), .Err(_) => .Err("sealed payload is not valid UTF-8") }
+}
+
+/// Seal `payload` for `recipient`: encrypt-then-sign, as described
+/// in the section header. Sender and recipient must both be
+/// enrolled and not revoked, the signing seed must derive the
+/// sender's enrolled key, and the recipient must have an enrolled
+/// encryption key. `ephemeral_seed` and `nonce` must be fresh
+/// CSPRNG output for every envelope; reuse of the pair is refused
+/// by `sender_state`, which must be persisted after every send.
+/// All-zero key material is refused outright.
+pub fn seal_envelope(allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], kind: str, issued_at: u64, payload: str) -> Result<str, str> {
+    if all_zero_bytes(vec_from_arr32(seed)) {
+        return .Err("signing seed must not be all zero")
+    }
+    if all_zero_bytes(vec_from_arr32(ephemeral_seed)) {
+        return .Err("ephemeral seed must not be all zero")
+    }
+    let nonce_vec = Vec.new<u8>()
+    for b in nonce { nonce_vec.push(b) }
+    if all_zero_bytes(nonce_vec.clone()) {
+        return .Err("sealed nonce must not be all zero")
+    }
+    if vec_from_arr32(seed) == vec_from_arr32(ephemeral_seed) {
+        return .Err("ephemeral seed must differ from signing seed")
+    }
+    if !is_valid_replica_id(kind) { return .Err("envelope kind invalid") }
+    if !is_valid_replica_id(recipient) { return .Err("envelope recipient invalid") }
+    if is_sentinel_u64(issued_at) { return .Err("envelope issued_at invalid") }
+    if json_too_large(payload) { return .Err("envelope payload too large") }
+    let sender_idx = peer_entry_index(allowlist, sender_state.sender)
+    if sender_idx >= allowlist.entries.len() || allowlist.entries[sender_idx].revoked {
+        return .Err("sealed merge rejected")
+    }
+    if ed25519_public_key_hex(seed) != allowlist.entries[sender_idx].signing_key {
+        return .Err("sealed merge rejected")
+    }
+    let recipient_idx = peer_entry_index(allowlist, recipient)
+    if recipient_idx >= allowlist.entries.len() || allowlist.entries[recipient_idx].revoked {
+        return .Err("sealed merge rejected")
+    }
+    let recipient_key_hex = allowlist.entries[recipient_idx].encryption_key.clone()
+    if recipient_key_hex.is_empty() || !x25519_public_key_valid(recipient_key_hex) {
+        return .Err("sealed merge rejected")
+    }
+    let recipient_key = match hex_decode_strict(recipient_key_hex, 32) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let ephemeral_key = vec_from_arr32(std.crypto.x25519_public(ephemeral_seed))
+    if ephemeral_key == recipient_key {
+        return .Err("ephemeral key must differ from recipient key")
+    }
+    let fingerprint_result = merge_sender_fingerprint(ephemeral_key.clone(), nonce_vec.clone())
+    if fingerprint_result is .Err(e) { return .Err(e.clone()) }
+    let fingerprint = match fingerprint_result { .Ok(v) => v.clone(), .Err(_) => "" }
+    if merge_sender_fingerprint_seen(sender_state, fingerprint) {
+        return .Err("sealed ephemeral/nonce reuse refused")
+    }
+    let seq = sender_state.next_seq
+    if seq == 0 || is_sentinel_u64(seq) { return .Err("merge sender exhausted") }
+    let shared_result = try std.crypto.x25519_shared(ephemeral_seed, arr32_from_vec(recipient_key.clone()))
+    if shared_result is .Err(_) { return .Err("sealed key agreement failed") }
+    let shared = match shared_result { .Ok(v) => vec_from_arr32(v), .Err(_) => Vec.new<u8>() }
+    if all_zero_bytes(shared.clone()) { return .Err("sealed key agreement failed") }
+    let key_result = sealed_derive_key(shared, ephemeral_key.clone(), recipient_key, kind, sender_state.sender, recipient, sender_state.context, seq)
+    if key_result is .Err(e) { return .Err(e.clone()) }
+    let key = match key_result { .Ok(v) => v, .Err(_) => arr32_from_vec(Vec.new<u8>()) }
+    let ephemeral_hex_result = bytes_to_hex(ephemeral_key)
+    if ephemeral_hex_result is .Err(e) { return .Err(e.clone()) }
+    let ephemeral_hex = match ephemeral_hex_result { .Ok(v) => v.clone(), .Err(_) => "" }
+    let nonce_hex_result = bytes_to_hex(nonce_vec)
+    if nonce_hex_result is .Err(e) { return .Err(e.clone()) }
+    let nonce_hex = match nonce_hex_result { .Ok(v) => v.clone(), .Err(_) => "" }
+    let header = sealed_header(kind, sender_state.sender, recipient, sender_state.context, seq, issued_at, ephemeral_hex, nonce_hex)
+    let sealed_out = std.bytes.Bytes.new()
+    let seal_result = try std.crypto.chacha20_poly1305_seal(key, nonce, std.bytes.of_str(header), std.bytes.of_str(payload), mut sealed_out)
+    if seal_result is .Err(_) { return .Err("sealed encryption failed") }
+    let ciphertext_result = bytes_to_hex(std.bytes.Bytes.into_vec(sealed_out))
+    if ciphertext_result is .Err(e) { return .Err(e.clone()) }
+    let ciphertext = match ciphertext_result { .Ok(v) => v.clone(), .Err(_) => "" }
+    let input = sealed_signing_input(kind, sender_state.sender, recipient, sender_state.context, seq, issued_at, ephemeral_hex, nonce_hex, ciphertext)
+    let raw_sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input))
+    let sig_vec = Vec.new<u8>()
+    for b in raw_sig { sig_vec.push(b) }
+    let signature_result = bytes_to_hex(sig_vec)
+    if signature_result is .Err(e) { return .Err(e.clone()) }
+    let envelope = SealedEnvelopeV3 {
+        version: 3,
+        alg: sealed_alg(),
+        kind: kind.clone(),
+        sender: sender_state.sender.clone(),
+        recipient: recipient.clone(),
+        context: sender_state.context.clone(),
+        seq: seq,
+        issued_at: issued_at,
+        ephemeral_key: ephemeral_hex.clone(),
+        nonce: nonce_hex.clone(),
+        ciphertext: ciphertext.clone(),
+        signature: match signature_result { .Ok(v) => v.clone(), .Err(_) => "" },
+    }
+    let encoded = checked_json(std.json.encode(envelope))
+    if encoded is .Err(e) { return .Err(e.clone()) }
+    if !merge_sender_claim(mut sender_state, fingerprint) {
+        return .Err("sealed ephemeral/nonce reuse refused")
+    }
+    encoded
+}
+
+/// Open a sealed envelope without recording replay: allowlist,
+/// signature, skew, AEAD, and UTF-8 checks, in that order. The
+/// caller decodes and binds the payload, then records the seq;
+/// typed merge_sealed forms do exactly that atomically.
+fn open_sealed_payload(allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], expected_kind: str, expected_context: str, envelope_json: str, now: u64, max_skew: u64) -> Result<AuthenticatedPayload, str> {
+    if is_sentinel_u64(now) || is_sentinel_u64(max_skew) {
+        return .Err("envelope clock or skew exhausted")
+    }
+    if all_zero_bytes(vec_from_arr32(recipient_secret)) {
+        return .Err("sealed merge rejected")
+    }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<SealedEnvelopeV3>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => SealedEnvelopeV3 { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), recipient: "".clone(), context: "".clone(), seq: 0, issued_at: 0, ephemeral_key: "".clone(), nonce: "".clone(), ciphertext: "".clone(), signature: "".clone() } }
+    if e.version != 3 || e.alg != sealed_alg() {
+        return .Err("unsupported envelope version or alg")
+    }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if e.recipient != recipient { return .Err("sealed merge rejected") }
+    if !is_valid_replica_id(e.sender) || !is_valid_replica_id(e.recipient)
+        || !valid_envelope_context(e.context)
+        || !envelope_v2_metadata_valid(e.seq, e.issued_at) {
+        return .Err("envelope field invalid")
+    }
+    let sender_idx = peer_entry_index(allowlist, e.sender)
+    if sender_idx >= allowlist.entries.len() || allowlist.entries[sender_idx].revoked {
+        return .Err("sealed merge rejected")
+    }
+    let recipient_idx = peer_entry_index(allowlist, recipient)
+    if recipient_idx >= allowlist.entries.len() || allowlist.entries[recipient_idx].revoked {
+        return .Err("sealed merge rejected")
+    }
+    // The secret must derive exactly the enrolled recipient key:
+    // decrypting with an unenrolled or rotated-away key fails
+    // closed instead of silently succeeding out of band.
+    if x25519_public_key_hex(recipient_secret) != allowlist.entries[recipient_idx].encryption_key {
+        return .Err("sealed merge rejected")
+    }
+    let public_decoded = hex_decode_strict(allowlist.entries[sender_idx].signing_key, 32)
+    if public_decoded is .Err(_) { return .Err("sealed merge rejected") }
+    let public_key = match public_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_point_valid(public_key.clone()) {
+        return .Err("sealed merge rejected")
+    }
+    let sig_decoded = hex_decode_strict(e.signature, 64)
+    if sig_decoded is .Err(_) { return .Err("sealed merge rejected") }
+    let sig = match sig_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_signature_canonical(sig.clone()) {
+        return .Err("sealed merge rejected")
+    }
+    let input = sealed_signing_input(e.kind, e.sender, e.recipient, e.context, e.seq, e.issued_at, e.ephemeral_key, e.nonce, e.ciphertext)
+    if !(std.crypto.ed25519_verify_bytes(arr32_from_vec(public_key), std.bytes.of_str(input), sig) is .Valid) {
+        return .Err("sealed merge rejected")
+    }
+    if !lww_timestamp_within_drift(e.issued_at, now, max_skew) {
+        return .Err("envelope issued_at beyond skew bound")
+    }
+    let ephemeral_decoded = hex_decode_strict(e.ephemeral_key, 32)
+    if ephemeral_decoded is .Err(_) { return .Err("sealed merge rejected") }
+    let ephemeral_key = match ephemeral_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let nonce_decoded = hex_decode_strict(e.nonce, 12)
+    if nonce_decoded is .Err(_) { return .Err("sealed merge rejected") }
+    let nonce_vec = match nonce_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if all_zero_bytes(nonce_vec.clone()) { return .Err("sealed merge rejected") }
+    let ciphertext_decoded = hex_decode_any(e.ciphertext, max_json_len() + 16)
+    if ciphertext_decoded is .Err(_) { return .Err("sealed merge rejected") }
+    let ciphertext = match ciphertext_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if ciphertext.len() < 16 { return .Err("sealed merge rejected") }
+    let recipient_key = match hex_decode_strict(allowlist.entries[recipient_idx].encryption_key, 32) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let shared_result = try std.crypto.x25519_shared(recipient_secret, arr32_from_vec(ephemeral_key.clone()))
+    if shared_result is .Err(_) { return .Err("sealed merge rejected") }
+    let shared = match shared_result { .Ok(v) => vec_from_arr32(v), .Err(_) => Vec.new<u8>() }
+    if all_zero_bytes(shared.clone()) { return .Err("sealed merge rejected") }
+    let key_result = sealed_derive_key(shared, ephemeral_key, recipient_key, e.kind, e.sender, e.recipient, e.context, e.seq)
+    if key_result is .Err(_) { return .Err("sealed merge rejected") }
+    let key = match key_result { .Ok(v) => v, .Err(_) => arr32_from_vec(Vec.new<u8>()) }
+    let nonce: [u8; 12] = [0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 12 { break }
+        nonce[i] = nonce_vec[i]
+        i = i + 1
+    }
+    let header = sealed_header(e.kind, e.sender, e.recipient, e.context, e.seq, e.issued_at, e.ephemeral_key, e.nonce)
+    let plain_out = std.bytes.Bytes.new()
+    let open_result = try std.crypto.chacha20_poly1305_open(key, nonce, std.bytes.of_str(header), ciphertext, mut plain_out)
+    if open_result is .Err(_) { return .Err("sealed merge rejected") }
+    let payload = bytes_vec_to_str(std.bytes.Bytes.into_vec(plain_out))
+    if payload is .Err(e2) { return .Err(e2.clone()) }
+    let payload_str = match payload { .Ok(v) => v.clone(), .Err(_) => "" }
+    if json_too_large(payload_str) { return .Err("envelope payload too large") }
+    .Ok(AuthenticatedPayload {
+        sender: e.sender.clone(),
+        seq: e.seq,
+        payload: payload_str,
+    })
+}
+
+/// Open a sealed envelope and record its seq in `window`,
+/// returning the payload. Typed merge_sealed forms are preferred
+/// (decode, sender binding, and atomic merge included).
+pub fn open_sealed_envelope(allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], expected_kind: str, expected_context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<str, str> {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, expected_kind, expected_context, envelope_json, now, max_skew)
+    if opened is .Err(e) { return .Err(e.clone()) }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    if !window.check_and_record(expected_context, auth.sender, auth.seq) {
+        return .Err("envelope replay or outside replay window")
+    }
+    .Ok(auth.payload.clone())
+}
+
+// ---------- typed authenticated / sealed merge ----------
+//
+// One pair per CRDT type. The sender is the state's replica (for
+// LWW, the writer) and must match the MergeSender identity; the
+// decoded replica/writer must match the authenticated sender, so
+// an envelope cannot launder a spoofed replica field. Contents may
+// still carry other replicas' dots relayed by the sender --
+// authenticated and encrypted as the sender's assertion, not as
+// each dot's origin. Merge is atomic: any rejection (unknown or
+// revoked peer, bad signature, tampered ciphertext, far-future
+// issued_at or LWW payload timestamp, undecodable or mis-bound
+// state, replay) returns false with local state untouched and no
+// replay seq recorded, except that a replay rejection itself is
+// the window doing its job.
+
+
+pub fn GCounter.to_authenticated_merge_json(c: GCounter, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if c.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = c.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "g_counter", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn GCounter.merge_authenticated(mut c: GCounter, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "g_counter", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = GCounter.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    c.merge(other)
+    true
+}
+pub fn GCounter.to_sealed_merge_json(c: GCounter, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if c.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = c.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "g_counter", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn GCounter.merge_sealed(mut c: GCounter, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "g_counter", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = GCounter.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => GCounter.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    c.merge(other)
+    true
+}
+
+
+pub fn PNCounter.to_authenticated_merge_json(c: PNCounter, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if c.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = c.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "pn_counter", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn PNCounter.merge_authenticated(mut c: PNCounter, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "pn_counter", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = PNCounter.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    c.merge(other)
+    true
+}
+pub fn PNCounter.to_sealed_merge_json(c: PNCounter, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if c.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = c.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "pn_counter", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn PNCounter.merge_sealed(mut c: PNCounter, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "pn_counter", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = PNCounter.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => PNCounter.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    c.merge(other)
+    true
+}
+
+
+pub fn ORSet.to_authenticated_merge_json(s: ORSet, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if s.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = s.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "or_set", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn ORSet.merge_authenticated(mut s: ORSet, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "or_set", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = ORSet.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => ORSet.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    s.merge(other)
+    true
+}
+pub fn ORSet.to_sealed_merge_json(s: ORSet, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if s.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = s.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "or_set", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn ORSet.merge_sealed(mut s: ORSet, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "or_set", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = ORSet.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => ORSet.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    s.merge(other)
+    true
+}
+
+
+pub fn MVRegister.to_authenticated_merge_json(r: MVRegister, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if r.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = r.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "mv_register", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn MVRegister.merge_authenticated(mut r: MVRegister, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "mv_register", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = MVRegister.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => MVRegister.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    r.merge(other)
+    true
+}
+pub fn MVRegister.to_sealed_merge_json(r: MVRegister, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if r.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = r.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "mv_register", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn MVRegister.merge_sealed(mut r: MVRegister, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "mv_register", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = MVRegister.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => MVRegister.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    r.merge(other)
+    true
+}
+
+
+pub fn RgaText.to_authenticated_merge_json(t: RgaText, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if t.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = t.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "rga_text", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn RgaText.merge_authenticated(mut t: RgaText, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "rga_text", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = RgaText.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    t.merge(other)
+    true
+}
+pub fn RgaText.to_sealed_merge_json(t: RgaText, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if t.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = t.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "rga_text", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn RgaText.merge_sealed(mut t: RgaText, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "rga_text", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = RgaText.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    t.merge(other)
+    true
+}
+
+
+pub fn LWWRegister.to_authenticated_merge_json(r: LWWRegister, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    if r.writer != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = r.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "lww_register", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn LWWRegister.merge_authenticated(mut r: LWWRegister, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "lww_register", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = LWWRegister.from_json_bounded(auth.payload, now, max_skew)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    if !other.is_set() || other.writer() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    r.merge_bounded(other, now, max_skew)
+}
+pub fn LWWRegister.to_sealed_merge_json(r: LWWRegister, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    if r.writer != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = r.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "lww_register", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn LWWRegister.merge_sealed(mut r: LWWRegister, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "lww_register", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = LWWRegister.from_json_bounded(auth.payload, now, max_skew)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    if !other.is_set() || other.writer() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    r.merge_bounded(other, now, max_skew)
+}
