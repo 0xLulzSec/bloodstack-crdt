@@ -1154,11 +1154,13 @@ pub fn PNCounter.from_json(json: str) -> Result<PNCounter, str> {
 /// writer, and an oversized value are always rejected
 /// (set/merge/from_json). The legacy set/merge cannot know "now",
 /// so a merely far-future (but below-sentinel) timestamp from an
-/// untrusted peer can still win there;
-/// use set_bounded / merge_bounded / from_json_bounded with a local
-/// clock reading and a maximum drift for untrusted input -- that is
-/// the HLC-style guard, and rejected writes never enter state, so a
-/// later legitimate write can still win. Concurrent writes are
+/// untrusted peer can still win there; route untrusted input
+/// through set_bounded / merge_bounded / from_json_bounded, or the
+/// configured LwwIngressGuard (latched clock, fail-closed when no
+/// clock was ever observed), and signed input through the v2
+/// envelope forms, which bound the payload timestamp too.
+/// Rejected writes never enter state, so a later legitimate write
+/// can still win. Concurrent writes are
 /// still discarded by design; use MVRegister when they must not be.
 @derive(std.Json)
 pub struct LWWRegister {
@@ -4250,11 +4252,12 @@ fn valid_envelope_context(context: str) -> bool {
     // epoch+round for acks): an empty context would make every
     // envelope replayable everywhere, so it is refused on both
     // the sign and verify sides instead of being a silent
-    // caller footgun. Same-context replay of a state envelope
-    // remains possible by design and is harmless for state --
-    // merge is idempotent and an old state cannot regress a
-    // newer one -- while acks bind epoch+round in the context,
-    // so a captured ack cannot gate a later round's GC.
+    // caller footgun. Same-context replay of a v1 state envelope
+    // remains possible on this compatibility path; the v2 forms
+    // at the end of this file bind seq + issued_at and reject
+    // replays through a persisted ReplayWindow. Acks bind
+    // epoch+round in the context, so a captured ack cannot gate
+    // a later round's GC.
     if context.is_empty() || context.len() > 256 { return false }
     for c in context.chars() {
         let scalar: u32 = c
@@ -4873,6 +4876,754 @@ pub fn sign_ack_envelope_ed25519(seed: [u8; 32], replica: str, epoch: u64, round
 /// for expected_sender.
 pub fn Membership.ack_signed_ed25519(mut m: Membership, public_key_hex: str, expected_sender: str, envelope_json: str, now: u64) -> bool {
     let payload = verify_envelope_ed25519(public_key_hex, "ack_frontier", expected_sender, ack_context(m.epoch, m.ack_round), envelope_json)
+    if payload is .Err(_) { return false }
+    let frontier = Frontier.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if frontier is .Err(_) { return false }
+    let f = match frontier { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
+    m.ack_in_round(expected_sender, f, now, m.ack_round)
+}
+
+// ---------- clock-skew ingress guard + envelope replay window (v2) ----------
+//
+// Eliminates the two residual honest limits of the v1 paths:
+// (1) a far-future LWW timestamp from a legacy peer winning forever
+// through merge/from_json (which cannot know "now"), and
+// (2) same-context replay of a signed envelope.
+// The pure CRDT join (merge) stays total and order-independent --
+// bounding the join itself by a wall clock would break convergence,
+// because replicas with different clocks would reject different
+// writes. The bound therefore lives at ingress, where untrusted
+// state enters: LwwIngressGuard carries a configured maximum skew
+// and a latched clock reading, and refuses set writes when it has
+// never observed a clock reading (legacy state without clock
+// metadata fails closed instead of being trusted). Envelope v2
+// binds a per-sender sequence number and issue time into the
+// MAC/signature; verification enforces the skew bound on the issue
+// time and records the sequence in a ReplayWindow (sliding bitmap
+// per (context, sender), persisted as validated JSON, memory
+// capped by construction: at most max_peers entries of
+// window_size bits each, and a full window refuses new peers
+// rather than evicting -- eviction would reopen replay).
+// Legacy v1 envelopes carry no seq/issued_at metadata and are
+// rejected by every v2 verify path. The v1 paths remain for
+// compatibility with already-deployed peers; new deployments
+// should sign v2 and verify through a persisted ReplayWindow.
+
+/// Default replay window: sequence numbers remembered per peer.
+pub fn default_replay_window_size() -> u64 { 1024 }
+/// Default cap on (context, sender) peers tracked at once.
+pub fn default_replay_max_peers() -> u64 { 256 }
+/// Hard caps so a crafted persisted window cannot exhaust memory.
+pub fn max_replay_window_size() -> u64 { 8192 }
+pub fn max_replay_peers() -> u64 { 4096 }
+
+@derive(std.Json)
+pub struct ReplayEntry {
+    context: str
+    sender: str
+    highest: u64
+    bits: Vec<u64>
+}
+
+/// Sliding-window replay dedup, one entry per (context, sender).
+/// Bit `i` of `bits` records whether seq `highest - i` was seen.
+/// Persist with to_json and restore with from_json across restarts:
+/// a window that is not persisted cannot reject replays from
+/// before the restart, so persistence is part of the contract.
+@derive(std.Json)
+pub struct ReplayWindow {
+    version: u64
+    kind: str
+    window_size: u64
+    max_peers: u64
+    entries: Vec<ReplayEntry>
+}
+
+fn replay_words(window_size: u64) -> u64 { (window_size + 63) / 64 }
+
+fn replay_limits_valid(window_size: u64, max_peers: u64) -> bool {
+    window_size >= 1 && window_size <= max_replay_window_size()
+        && max_peers >= 1 && max_peers <= max_replay_peers()
+}
+
+fn replay_zero_bits(window_size: u64) -> Vec<u64> {
+    let bits = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= replay_words(window_size) { break }
+        bits.push(0)
+        i = i + 1
+    }
+    bits
+}
+
+fn replay_bit(bits: Vec<u64>, offset: u64) -> bool {
+    ((bits[offset / 64] >> (offset % 64)) & 1) == 1
+}
+
+fn replay_set_bit(mut bits: Vec<u64>, offset: u64) {
+    bits[offset / 64] = bits[offset / 64] | (1 << (offset % 64))
+}
+
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow {
+        version: 1,
+        kind: "replay_window".clone(),
+        window_size: default_replay_window_size(),
+        max_peers: default_replay_max_peers(),
+        entries: Vec.new<ReplayEntry>(),
+    }
+}
+
+pub fn ReplayWindow.try_with_limits(window_size: u64, max_peers: u64) -> Result<ReplayWindow, str> {
+    if !replay_limits_valid(window_size, max_peers) {
+        return .Err("replay window limits invalid")
+    }
+    .Ok(ReplayWindow {
+        version: 1,
+        kind: "replay_window".clone(),
+        window_size: window_size,
+        max_peers: max_peers,
+        entries: Vec.new<ReplayEntry>(),
+    })
+}
+
+pub fn ReplayWindow.window_size(w: ReplayWindow) -> u64 { w.window_size }
+pub fn ReplayWindow.max_peers(w: ReplayWindow) -> u64 { w.max_peers }
+pub fn ReplayWindow.peer_count(w: ReplayWindow) -> u64 { w.entries.len() }
+
+pub fn ReplayWindow.duplicate(w: ReplayWindow) -> ReplayWindow {
+    let entries = Vec.new<ReplayEntry>()
+    for e in w.entries {
+        let bits = Vec.new<u64>()
+        for b in e.bits { bits.push(b) }
+        entries.push(ReplayEntry {
+            context: e.context.clone(),
+            sender: e.sender.clone(),
+            highest: e.highest,
+            bits: bits,
+        })
+    }
+    ReplayWindow {
+        version: 1,
+        kind: "replay_window".clone(),
+        window_size: w.window_size,
+        max_peers: w.max_peers,
+        entries: entries,
+    }
+}
+
+fn replay_entry_index(w: ReplayWindow, context: str, sender: str) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= w.entries.len() { break }
+        if w.entries[i].context == context && w.entries[i].sender == sender {
+            return i
+        }
+        i = i + 1
+    }
+    w.entries.len()
+}
+
+/// True when `seq` was already recorded for (context, sender), or
+/// is too old to still be inside the window. Peek only: records
+/// nothing, so callers can check before authenticating -- but the
+/// authoritative gate is check_and_record after authentication.
+pub fn ReplayWindow.seen(w: ReplayWindow, context: str, sender: str, seq: u64) -> bool {
+    if seq == 0 || is_sentinel_u64(seq) { return true }
+    let idx = replay_entry_index(w, context, sender)
+    if idx >= w.entries.len() { return false }
+    let entry = w.entries[idx]
+    if seq > entry.highest { return false }
+    let offset = entry.highest - seq
+    if offset >= w.window_size { return true }
+    replay_bit(entry.bits, offset)
+}
+
+/// Record `seq` for (context, sender); true when it is fresh and
+/// now recorded, false -- nothing recorded -- for a replay, a seq
+/// older than the window, seq 0 / sentinel, an invalid
+/// context/sender, or a new peer while the window already tracks
+/// max_peers peers (fail closed: evicting a peer would let its
+/// captured envelopes replay). Out-of-order delivery inside the
+/// window is accepted exactly once.
+pub fn ReplayWindow.check_and_record(mut w: ReplayWindow, context: str, sender: str, seq: u64) -> bool {
+    if !valid_envelope_context(context) || !is_valid_replica_id(sender) {
+        return false
+    }
+    if seq == 0 || is_sentinel_u64(seq) { return false }
+    if !replay_limits_valid(w.window_size, w.max_peers) { return false }
+    let idx = replay_entry_index(w, context, sender)
+    if idx >= w.entries.len() {
+        if w.entries.len() >= w.max_peers { return false }
+        let bits = replay_zero_bits(w.window_size)
+        replay_set_bit(mut bits, 0)
+        w.entries.push(ReplayEntry {
+            context: context.clone(),
+            sender: sender.clone(),
+            highest: seq,
+            bits: bits,
+        })
+        return true
+    }
+    let entry = w.entries[idx]
+    if entry.bits.len() != replay_words(w.window_size) { return false }
+    if seq > entry.highest {
+        let diff = seq - entry.highest
+        let bits = replay_zero_bits(w.window_size)
+        if diff < w.window_size {
+            let offset: u64 = 0
+            loop {
+                if offset + diff >= w.window_size { break }
+                if replay_bit(entry.bits, offset) {
+                    replay_set_bit(mut bits, offset + diff)
+                }
+                offset = offset + 1
+            }
+        }
+        replay_set_bit(mut bits, 0)
+        w.entries[idx].bits = bits
+        w.entries[idx].highest = seq
+        return true
+    }
+    let offset = entry.highest - seq
+    if offset >= w.window_size { return false }
+    if replay_bit(entry.bits, offset) { return false }
+    replay_set_bit(mut w.entries[idx].bits, offset)
+    true
+}
+
+pub fn ReplayWindow.to_json(w: ReplayWindow) -> str {
+    std.json.encode(w.duplicate())
+}
+
+pub fn ReplayWindow.try_to_json(w: ReplayWindow) -> Result<str, str> {
+    if !replay_limits_valid(w.window_size, w.max_peers) {
+        return .Err("replay window limits invalid")
+    }
+    if w.entries.len() > w.max_peers {
+        return .Err("replay window over peer cap")
+    }
+    checked_json(w.to_json())
+}
+
+/// Restore a persisted window. Crafted state fails closed:
+/// duplicate peers, wrong bitmap length, bits set beyond the
+/// window, a highest seq that is 0/sentinel or whose own bit is
+/// unset (a state check_and_record can never produce), and
+/// over-cap entries are all rejected.
+pub fn ReplayWindow.from_json(json: str) -> Result<ReplayWindow, str> {
+    if json_too_large(json) { return .Err("replay_window JSON too large") }
+    let parsed = try std.json.decode<ReplayWindow>(json)
+    if parsed is .Err(_) { return .Err("invalid replay_window JSON") }
+    let w = match parsed { .Ok(v) => v, .Err(_) => ReplayWindow.new() }
+    if w.version != 1 || w.kind != "replay_window" {
+        return .Err("unsupported replay_window version or kind")
+    }
+    if !replay_limits_valid(w.window_size, w.max_peers) {
+        return .Err("replay window limits invalid")
+    }
+    if w.entries.len() > w.max_peers {
+        return .Err("replay window over peer cap")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= w.entries.len() { break }
+        let e = w.entries[i]
+        if !valid_envelope_context(e.context) || !is_valid_replica_id(e.sender) {
+            return .Err("replay window peer invalid")
+        }
+        if e.highest == 0 || is_sentinel_u64(e.highest) {
+            return .Err("replay window highest invalid")
+        }
+        if e.bits.len() != replay_words(w.window_size) {
+            return .Err("replay window bitmap length invalid")
+        }
+        if !replay_bit(e.bits, 0) {
+            return .Err("replay window highest bit unset")
+        }
+        let offset = w.window_size
+        loop {
+            if offset >= w.window_size + 64 { break }
+            if offset / 64 < e.bits.len() && replay_bit(e.bits, offset) {
+                return .Err("replay window bit beyond window")
+            }
+            offset = offset + 1
+        }
+        let j = i + 1
+        loop {
+            if j >= w.entries.len() { break }
+            if w.entries[j].context == e.context && w.entries[j].sender == e.sender {
+                return .Err("replay window duplicate peer")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .Ok(w)
+}
+
+/// Configured clock-skew bound for LWW ingress. `max_skew` is in
+/// the same unit as LWW timestamps and the caller's clock readings
+/// (e.g. milliseconds); a write further than max_skew ahead of the
+/// latched local clock is rejected and never enters state, so a
+/// later legitimate write can still win. The latch only moves
+/// forward: a clock regression cannot shrink the bound, and a
+/// sentinel reading is refused instead of latched. A guard that
+/// has never observed a clock reading rejects every set write on
+/// the *_observed paths -- legacy state without clock metadata
+/// fails closed rather than being trusted.
+@derive(std.Json)
+pub struct LwwIngressGuard {
+    version: u64
+    kind: str
+    max_skew: u64
+    last_now: u64
+    observed: bool
+}
+
+pub fn LwwIngressGuard.try_new(max_skew: u64) -> Result<LwwIngressGuard, str> {
+    if is_sentinel_u64(max_skew) {
+        return .Err("lww ingress max_skew exhausted")
+    }
+    .Ok(LwwIngressGuard {
+        version: 1,
+        kind: "lww_ingress_guard".clone(),
+        max_skew: max_skew,
+        last_now: 0,
+        observed: false,
+    })
+}
+
+pub fn LwwIngressGuard.max_skew(g: LwwIngressGuard) -> u64 { g.max_skew }
+pub fn LwwIngressGuard.last_now(g: LwwIngressGuard) -> u64 { g.last_now }
+pub fn LwwIngressGuard.has_observed_now(g: LwwIngressGuard) -> bool { g.observed }
+
+pub fn LwwIngressGuard.duplicate(g: LwwIngressGuard) -> LwwIngressGuard {
+    LwwIngressGuard {
+        version: 1,
+        kind: "lww_ingress_guard".clone(),
+        max_skew: g.max_skew,
+        last_now: g.last_now,
+        observed: g.observed,
+    }
+}
+
+/// Latch a local clock reading. False -- latch untouched -- for a
+/// sentinel reading, so one bogus far-future call cannot freeze
+/// the guard the way it must not freeze Membership.
+pub fn LwwIngressGuard.observe_now(mut g: LwwIngressGuard, now: u64) -> bool {
+    if is_sentinel_u64(now) { return false }
+    if !g.observed || now > g.last_now { g.last_now = now }
+    g.observed = true
+    true
+}
+
+/// True when `timestamp` is admissible against the latched clock:
+/// observed, non-sentinel, and at most max_skew ahead (the exact
+/// boundary now + max_skew is admissible, one past it is not).
+pub fn LwwIngressGuard.admit(g: LwwIngressGuard, timestamp: u64) -> bool {
+    g.observed && lww_timestamp_within_drift(timestamp, g.last_now, g.max_skew)
+}
+
+/// Merge untrusted `other` into `r` under the skew bound, latching
+/// `now` first. False -- `r` unchanged -- when `now` is a sentinel
+/// or the incoming write is beyond the bound; the rejected write
+/// never poisons `r`, so a legitimate write still wins after it.
+pub fn LwwIngressGuard.merge_register(mut g: LwwIngressGuard, mut r: LWWRegister, other: LWWRegister, now: u64) -> bool {
+    if !g.observe_now(now) { return false }
+    if !other.is_set() { return true }
+    if !g.admit(other.timestamp()) { return false }
+    r.merge_bounded(other, g.last_now, g.max_skew)
+}
+
+/// merge_register without a fresh clock reading: uses the latched
+/// clock, and fails closed on a set write when the guard has
+/// never observed one (legacy peer, no clock metadata).
+pub fn LwwIngressGuard.merge_register_observed(mut g: LwwIngressGuard, mut r: LWWRegister, other: LWWRegister) -> bool {
+    if !other.is_set() { return true }
+    if !g.admit(other.timestamp()) { return false }
+    r.merge_bounded(other, g.last_now, g.max_skew)
+}
+
+/// Delta application under the same bound; a far-future delta
+/// must not bypass the guard a far-future full state cannot.
+pub fn LwwIngressGuard.apply_delta(mut g: LwwIngressGuard, mut r: LWWRegister, delta: LWWRegister, now: u64) -> bool {
+    g.merge_register(mut r, delta, now)
+}
+
+/// Decode untrusted LWW JSON under the skew bound, latching `now`.
+pub fn LwwIngressGuard.decode_register(mut g: LwwIngressGuard, json: str, now: u64) -> Result<LWWRegister, str> {
+    if !g.observe_now(now) {
+        return .Err("lww ingress clock reading exhausted")
+    }
+    LWWRegister.from_json_bounded(json, g.last_now, g.max_skew)
+}
+
+/// decode_register against the latched clock only; a set write is
+/// rejected when no clock reading was ever observed.
+pub fn LwwIngressGuard.decode_register_observed(mut g: LwwIngressGuard, json: str) -> Result<LWWRegister, str> {
+    let parsed = LWWRegister.from_json(json)
+    if parsed is .Err(e) { return .Err(e.clone()) }
+    let r = match parsed { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    if r.is_set() && !g.admit(r.timestamp()) {
+        return .Err("lww_register timestamp beyond skew bound or no clock observed")
+    }
+    .Ok(r)
+}
+
+pub fn LwwIngressGuard.to_json(g: LwwIngressGuard) -> str {
+    std.json.encode(g.duplicate())
+}
+
+pub fn LwwIngressGuard.try_to_json(g: LwwIngressGuard) -> Result<str, str> {
+    if is_sentinel_u64(g.max_skew) || is_sentinel_u64(g.last_now) {
+        return .Err("lww ingress guard state exhausted")
+    }
+    if !g.observed && g.last_now != 0 {
+        return .Err("lww ingress guard clock inconsistent")
+    }
+    checked_json(g.to_json())
+}
+
+/// Restore a persisted guard; sentinel or inconsistent clock
+/// state (a latched time that was never observed) is rejected.
+pub fn LwwIngressGuard.from_json(json: str) -> Result<LwwIngressGuard, str> {
+    if json_too_large(json) { return .Err("lww_ingress_guard JSON too large") }
+    let parsed = try std.json.decode<LwwIngressGuard>(json)
+    if parsed is .Err(_) { return .Err("invalid lww_ingress_guard JSON") }
+    let g = match parsed { .Ok(v) => v, .Err(_) => LwwIngressGuard { version: 0, kind: "".clone(), max_skew: 0, last_now: 0, observed: false } }
+    if g.version != 1 || g.kind != "lww_ingress_guard" {
+        return .Err("unsupported lww_ingress_guard version or kind")
+    }
+    if is_sentinel_u64(g.max_skew) || is_sentinel_u64(g.last_now) {
+        return .Err("lww ingress guard state exhausted")
+    }
+    if !g.observed && g.last_now != 0 {
+        return .Err("lww ingress guard clock inconsistent")
+    }
+    .Ok(g)
+}
+
+// ---------- signed envelope v2: seq + issued_at, replay window ----------
+
+@derive(std.Json)
+pub struct SignedEnvelopeV2 {
+    version: u64
+    kind: str
+    sender: str
+    context: str
+    seq: u64
+    issued_at: u64
+    payload: str
+    mac: str
+}
+
+fn envelope_v2_metadata_valid(seq: u64, issued_at: u64) -> bool {
+    seq >= 1 && !is_sentinel_u64(seq) && !is_sentinel_u64(issued_at)
+}
+
+fn envelope_v2_mac_hex(key: str, kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: str) -> Result<str, str> {
+    let input = "bloodstack-crdt-signed-v2\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${context.len()}:${context}\u{0}${seq}\u{0}${issued_at}\u{0}${payload.len()}:${payload}"
+    let digest = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(input))
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let b = digest[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    let parsed = try buf.to_str()
+    match parsed { .Ok(v) => .Ok(v.clone()), .Err(_) => .Err("hex encoding failed") }
+}
+
+/// Sign `payload` as `sender` for `kind` within `context`, binding
+/// the per-(context, sender) sequence number `seq` (strictly
+/// increasing per envelope the sender mints in this context; gaps
+/// and out-of-order delivery inside the window are fine, reuse is
+/// rejected at verify) and the issue time `issued_at` (same unit
+/// as the verifier's clock) into the MAC.
+pub fn sign_envelope_v2(key: str, kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: str) -> Result<str, str> {
+    if !valid_signing_key(key) { return .Err("signing key too short or too long") }
+    if !is_valid_replica_id(kind) { return .Err("envelope kind invalid") }
+    if !is_valid_replica_id(sender) { return .Err("envelope sender invalid") }
+    if !valid_envelope_context(context) { return .Err("envelope context invalid") }
+    if !envelope_v2_metadata_valid(seq, issued_at) {
+        return .Err("envelope seq or issued_at invalid")
+    }
+    if json_too_large(payload) { return .Err("envelope payload too large") }
+    let mac = envelope_v2_mac_hex(key, kind, sender, context, seq, issued_at, payload)
+    if mac is .Err(e) { return .Err(e.clone()) }
+    let envelope = SignedEnvelopeV2 {
+        version: 2,
+        kind: kind.clone(),
+        sender: sender.clone(),
+        context: context.clone(),
+        seq: seq,
+        issued_at: issued_at,
+        payload: payload.clone(),
+        mac: match mac { .Ok(v) => v.clone(), .Err(_) => "" },
+    }
+    checked_json(std.json.encode(envelope))
+}
+
+/// Unverified sender peek for v2 envelopes (per-replica key
+/// selection); attacker-controlled until the MAC verifies.
+pub fn signed_envelope_v2_sender(envelope_json: str) -> Result<str, str> {
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<SignedEnvelopeV2>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => SignedEnvelopeV2 { version: 0, kind: "".clone(), sender: "".clone(), context: "".clone(), seq: 0, issued_at: 0, payload: "".clone(), mac: "".clone() } }
+    if e.version != 2 || !is_valid_replica_id(e.sender) {
+        return .Err("unsupported envelope version or sender")
+    }
+    .Ok(e.sender.clone())
+}
+
+/// Verify a v2 envelope and return its payload, recording its seq
+/// in `window`. Order is fail-closed and DoS-safe: fields and MAC
+/// first, then the issued_at skew bound (at most max_skew ahead of
+/// `now`, boundary inclusive), and only then is the seq recorded
+/// -- a forged or far-future envelope never burns a seq the honest
+/// envelope still needs. Err -- payload withheld, seq unrecorded
+/// except on replay/window rejection -- on any mismatch, a legacy
+/// v1 envelope (no seq/issued_at metadata), a replayed or
+/// out-of-window seq, or a full window. Persist `window` after
+/// every successful verify.
+pub fn verify_envelope_v2(key: str, expected_kind: str, expected_sender: str, expected_context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<str, str> {
+    if !valid_signing_key(key) { return .Err("signing key too short or too long") }
+    if is_sentinel_u64(now) || is_sentinel_u64(max_skew) {
+        return .Err("envelope clock or skew exhausted")
+    }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<SignedEnvelopeV2>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => SignedEnvelopeV2 { version: 0, kind: "".clone(), sender: "".clone(), context: "".clone(), seq: 0, issued_at: 0, payload: "".clone(), mac: "".clone() } }
+    if e.version != 2 { return .Err("unsupported envelope version") }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if !expected_sender.is_empty() && e.sender != expected_sender {
+        return .Err("envelope sender mismatch")
+    }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if !is_valid_replica_id(e.sender) || !valid_envelope_context(e.context)
+        || !envelope_v2_metadata_valid(e.seq, e.issued_at)
+        || json_too_large(e.payload) || e.mac.len() != 64 {
+        return .Err("envelope field invalid")
+    }
+    let mac_result = envelope_v2_mac_hex(key, e.kind, e.sender, e.context, e.seq, e.issued_at, e.payload)
+    if mac_result is .Err(_) { return .Err("envelope MAC mismatch") }
+    let expected_mac = match mac_result { .Ok(v) => v.clone(), .Err(_) => "" }
+    if !std.crypto.ct_eq(std.bytes.of_str(expected_mac), std.bytes.of_str(e.mac)) {
+        return .Err("envelope MAC mismatch")
+    }
+    if !lww_timestamp_within_drift(e.issued_at, now, max_skew) {
+        return .Err("envelope issued_at beyond skew bound")
+    }
+    if !window.check_and_record(e.context, e.sender, e.seq) {
+        return .Err("envelope replay or outside replay window")
+    }
+    .Ok(e.payload.clone())
+}
+
+fn sign_state_v2(key: str, kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: Result<str, str>) -> Result<str, str> {
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let json = match payload { .Ok(v) => v.clone(), .Err(_) => "" }
+    sign_envelope_v2(key, kind, sender, context, seq, issued_at, json)
+}
+
+/// Typed v2 LWW transport: the payload timestamp itself must also
+/// be within max_skew of `now`, so a signed far-future write is
+/// rejected at ingress and can never poison the register -- the
+/// signed path no longer bypasses the drift bound.
+pub fn LWWRegister.to_signed_json_v2(r: LWWRegister, key: str, context: str, seq: u64, issued_at: u64) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    sign_state_v2(key, "lww_register", r.writer, context, seq, issued_at, r.try_to_json())
+}
+
+pub fn LWWRegister.from_signed_json_v2(key: str, expected_sender: str, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<LWWRegister, str> {
+    let payload = verify_envelope_v2(key, "lww_register", expected_sender, context, envelope_json, mut window, now, max_skew)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = LWWRegister.from_json_bounded(match payload { .Ok(v) => v.clone(), .Err(_) => "" }, now, max_skew)
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    let sender = signed_envelope_v2_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if !r.is_set() || r.writer() != sender_id {
+        return .Err("signed lww_register writer mismatch")
+    }
+    .Ok(r)
+}
+
+/// Ack v2: epoch+round context binding as v1, plus seq replay
+/// dedup and the issued_at skew bound.
+pub fn sign_ack_envelope_v2(key: str, replica: str, epoch: u64, round: u64, seq: u64, issued_at: u64, frontier: Frontier) -> Result<str, str> {
+    if is_sentinel_u64(epoch) || is_sentinel_u64(round) {
+        return .Err("ack epoch or round exhausted")
+    }
+    sign_state_v2(key, "ack_frontier", replica, ack_context(epoch, round), seq, issued_at, frontier.try_to_json())
+}
+
+pub fn Membership.ack_signed_v2(mut m: Membership, key: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let sender = signed_envelope_v2_sender(envelope_json)
+    if sender is .Err(_) { return false }
+    let replica = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    let payload = verify_envelope_v2(key, "ack_frontier", replica, ack_context(m.epoch, m.ack_round), envelope_json, mut window, now, max_skew)
+    if payload is .Err(_) { return false }
+    let frontier = Frontier.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if frontier is .Err(_) { return false }
+    let f = match frontier { .Ok(v) => v.duplicate(), .Err(_) => Frontier.new() }
+    m.ack_in_round(replica, f, now, m.ack_round)
+}
+
+// ---------- signed envelope v2 (Ed25519) ----------
+
+@derive(std.Json)
+pub struct Ed25519EnvelopeV2 {
+    version: u64
+    alg: str
+    kind: str
+    sender: str
+    context: str
+    seq: u64
+    issued_at: u64
+    payload: str
+    signature: str
+}
+
+fn ed25519_v2_signing_input(kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: str) -> str {
+    "bloodstack-crdt-signed-ed25519-v2\u{0}${kind.len()}:${kind}\u{0}${sender.len()}:${sender}\u{0}${context.len()}:${context}\u{0}${seq}\u{0}${issued_at}\u{0}${payload.len()}:${payload}"
+}
+
+pub fn sign_envelope_ed25519_v2(seed: [u8; 32], kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: str) -> Result<str, str> {
+    if !is_valid_replica_id(kind) { return .Err("envelope kind invalid") }
+    if !is_valid_replica_id(sender) { return .Err("envelope sender invalid") }
+    if !valid_envelope_context(context) { return .Err("envelope context invalid") }
+    if !envelope_v2_metadata_valid(seq, issued_at) {
+        return .Err("envelope seq or issued_at invalid")
+    }
+    if json_too_large(payload) { return .Err("envelope payload too large") }
+    let input = ed25519_v2_signing_input(kind, sender, context, seq, issued_at, payload)
+    let raw_sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input))
+    let sig = Vec.new<u8>()
+    for b in raw_sig { sig.push(b) }
+    let signature = bytes_to_hex(sig)
+    if signature is .Err(e) { return .Err(e.clone()) }
+    let envelope = Ed25519EnvelopeV2 {
+        version: 2,
+        alg: "ed25519".clone(),
+        kind: kind.clone(),
+        sender: sender.clone(),
+        context: context.clone(),
+        seq: seq,
+        issued_at: issued_at,
+        payload: payload.clone(),
+        signature: match signature { .Ok(v) => v.clone(), .Err(_) => "" },
+    }
+    checked_json(std.json.encode(envelope))
+}
+
+pub fn ed25519_envelope_v2_sender(envelope_json: str) -> Result<str, str> {
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<Ed25519EnvelopeV2>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => Ed25519EnvelopeV2 { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), context: "".clone(), seq: 0, issued_at: 0, payload: "".clone(), signature: "".clone() } }
+    if e.version != 2 || e.alg != "ed25519" || !is_valid_replica_id(e.sender) {
+        return .Err("unsupported envelope version, alg, or sender")
+    }
+    .Ok(e.sender.clone())
+}
+
+/// Ed25519 v2 verify: same fail-closed order as verify_envelope_v2
+/// (signature, then issued_at skew, then seq recording), with the
+/// strict key/signature canonicality checks of the v1 path and a
+/// required exact expected_sender.
+pub fn verify_envelope_ed25519_v2(public_key_hex: str, expected_kind: str, expected_sender: str, expected_context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<str, str> {
+    if expected_sender.is_empty() { return .Err("envelope expected sender required") }
+    if is_sentinel_u64(now) || is_sentinel_u64(max_skew) {
+        return .Err("envelope clock or skew exhausted")
+    }
+    let public_decoded = hex_decode_strict(public_key_hex, 32)
+    if public_decoded is .Err(_) { return .Err("ed25519 public key invalid") }
+    let public_key = match public_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_point_valid(public_key) {
+        return .Err("ed25519 public key invalid")
+    }
+    if json_too_large(envelope_json) { return .Err("envelope JSON too large") }
+    let parsed = try std.json.decode<Ed25519EnvelopeV2>(envelope_json)
+    if parsed is .Err(_) { return .Err("invalid envelope JSON") }
+    let e = match parsed { .Ok(v) => v, .Err(_) => Ed25519EnvelopeV2 { version: 0, alg: "".clone(), kind: "".clone(), sender: "".clone(), context: "".clone(), seq: 0, issued_at: 0, payload: "".clone(), signature: "".clone() } }
+    if e.version != 2 || e.alg != "ed25519" {
+        return .Err("unsupported envelope version or alg")
+    }
+    if e.kind != expected_kind { return .Err("envelope kind mismatch") }
+    if e.sender != expected_sender { return .Err("envelope sender mismatch") }
+    if e.context != expected_context { return .Err("envelope context mismatch") }
+    if !is_valid_replica_id(e.sender) || !valid_envelope_context(e.context)
+        || !envelope_v2_metadata_valid(e.seq, e.issued_at)
+        || json_too_large(e.payload) {
+        return .Err("envelope field invalid")
+    }
+    let sig_decoded = hex_decode_strict(e.signature, 64)
+    if sig_decoded is .Err(_) { return .Err("ed25519 signature invalid") }
+    let sig = match sig_decoded { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    if !ed25519_signature_canonical(sig) {
+        return .Err("ed25519 signature invalid")
+    }
+    let raw_key: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        raw_key[i] = public_key[i]
+        i = i + 1
+    }
+    let input = ed25519_v2_signing_input(e.kind, e.sender, e.context, e.seq, e.issued_at, e.payload)
+    if !(std.crypto.ed25519_verify_bytes(raw_key, std.bytes.of_str(input), sig) is .Valid) {
+        return .Err("ed25519 signature mismatch")
+    }
+    if !lww_timestamp_within_drift(e.issued_at, now, max_skew) {
+        return .Err("envelope issued_at beyond skew bound")
+    }
+    if !window.check_and_record(e.context, e.sender, e.seq) {
+        return .Err("envelope replay or outside replay window")
+    }
+    .Ok(e.payload.clone())
+}
+
+fn sign_state_ed25519_v2(seed: [u8; 32], kind: str, sender: str, context: str, seq: u64, issued_at: u64, payload: Result<str, str>) -> Result<str, str> {
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let json = match payload { .Ok(v) => v.clone(), .Err(_) => "" }
+    sign_envelope_ed25519_v2(seed, kind, sender, context, seq, issued_at, json)
+}
+
+pub fn LWWRegister.to_signed_json_ed25519_v2(r: LWWRegister, seed: [u8; 32], context: str, seq: u64, issued_at: u64) -> Result<str, str> {
+    if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }
+    sign_state_ed25519_v2(seed, "lww_register", r.writer, context, seq, issued_at, r.try_to_json())
+}
+
+pub fn LWWRegister.from_signed_json_ed25519_v2(public_key_hex: str, expected_sender: str, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> Result<LWWRegister, str> {
+    let payload = verify_envelope_ed25519_v2(public_key_hex, "lww_register", expected_sender, context, envelope_json, mut window, now, max_skew)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = LWWRegister.from_json_bounded(match payload { .Ok(v) => v.clone(), .Err(_) => "" }, now, max_skew)
+    if state is .Err(e) { return .Err(e.clone()) }
+    let r = match state { .Ok(v) => v.duplicate(), .Err(_) => LWWRegister.new("invalid") }
+    if !r.is_set() || r.writer() != expected_sender {
+        return .Err("signed lww_register writer mismatch")
+    }
+    .Ok(r)
+}
+
+pub fn sign_ack_envelope_ed25519_v2(seed: [u8; 32], replica: str, epoch: u64, round: u64, seq: u64, issued_at: u64, frontier: Frontier) -> Result<str, str> {
+    if is_sentinel_u64(epoch) || is_sentinel_u64(round) {
+        return .Err("ack epoch or round exhausted")
+    }
+    sign_state_ed25519_v2(seed, "ack_frontier", replica, ack_context(epoch, round), seq, issued_at, frontier.try_to_json())
+}
+
+pub fn Membership.ack_signed_ed25519_v2(mut m: Membership, public_key_hex: str, expected_sender: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let payload = verify_envelope_ed25519_v2(public_key_hex, "ack_frontier", expected_sender, ack_context(m.epoch, m.ack_round), envelope_json, mut window, now, max_skew)
     if payload is .Err(_) { return false }
     let frontier = Frontier.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
     if frontier is .Err(_) { return false }

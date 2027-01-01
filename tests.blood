@@ -2600,3 +2600,211 @@ test "merged state past caps fails try to json closed" {
     assert a.try_to_json() is .Err(_)
     assert a.contains("v0") && a.contains("v120001")
 }
+
+// ---------- skew guard + replay window v2 (honest-limit elimination) ----------
+
+fn must_guard(r: Result<LwwIngressGuard, str>) -> LwwIngressGuard {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => LwwIngressGuard { version: 0, kind: "", max_skew: 0, last_now: 0, observed: false } }
+}
+
+fn must_window(r: Result<ReplayWindow, str>) -> ReplayWindow {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => ReplayWindow.new() }
+}
+
+test "negative lww ingress guard far future legacy cannot poison" {
+    let guard = must_guard(LwwIngressGuard.try_new(10))
+    let r = LWWRegister.with_value("a", "real", 100)
+    let evil = LWWRegister.with_value("evil", "poison", 18446744073709551613)
+    // Legacy state, guard never observed a clock: fail closed.
+    assert !guard.has_observed_now()
+    assert !guard.merge_register_observed(mut r, evil)
+    assert r.value() == "real"
+    assert guard.decode_register_observed(evil.to_json()) is .Err(_)
+    // Unset legacy state carries no write and stays admissible.
+    assert guard.merge_register_observed(mut r, LWWRegister.new("evil"))
+    // Far-future write rejected at ingress; state unpoisoned and a
+    // legitimate later write still wins.
+    assert !guard.merge_register(mut r, evil, 100)
+    assert r.value() == "real"
+    assert guard.decode_register(evil.to_json(), 100) is .Err(_)
+    assert !guard.apply_delta(mut r, evil, 100)
+    assert r.set_bounded("next", 105, 100, 10)
+    assert r.value() == "next"
+    // Skew boundary exact: now + max_skew admitted, one past rejected.
+    let edge = LWWRegister.with_value("b", "edge", 110)
+    assert guard.merge_register(mut r, edge, 100)
+    assert r.value() == "edge"
+    let past = LWWRegister.with_value("b", "past", 111)
+    assert !guard.merge_register(mut r, past, 100)
+    assert r.value() == "edge"
+    // Clock regression cannot shrink the latched bound, and a
+    // sentinel reading is refused without latching.
+    assert guard.observe_now(1000)
+    assert guard.observe_now(5)
+    assert guard.last_now() == 1000
+    assert guard.admit(1010)
+    assert !guard.admit(1011)
+    assert !guard.observe_now(18446744073709551615)
+    assert !guard.observe_now(18446744073709551614)
+    assert guard.last_now() == 1000
+    assert LwwIngressGuard.try_new(18446744073709551615) is .Err(_)
+    // Persistence round-trips the latch; crafted state fails closed.
+    let restored = must_guard(LwwIngressGuard.from_json(guard.to_json()))
+    assert restored.max_skew() == 10
+    assert restored.last_now() == 1000
+    assert restored.admit(1010)
+    assert LwwIngressGuard.from_json("{\"version\":1,\"kind\":\"lww_ingress_guard\",\"max_skew\":10,\"last_now\":18446744073709551614,\"observed\":true}") is .Err(_)
+    assert LwwIngressGuard.from_json("{\"version\":1,\"kind\":\"lww_ingress_guard\",\"max_skew\":10,\"last_now\":5,\"observed\":false}") is .Err(_)
+}
+
+test "negative replay window duplicate outside window and cap" {
+    let w = must_window(ReplayWindow.try_with_limits(8, 2))
+    assert w.check_and_record("doc-1", "alice", 100)
+    // Replay inside the window rejected; out-of-order fresh seq
+    // inside the window accepted exactly once.
+    assert !w.check_and_record("doc-1", "alice", 100)
+    assert w.check_and_record("doc-1", "alice", 99)
+    assert !w.check_and_record("doc-1", "alice", 99)
+    // Window boundary: offset 7 (seq 93) inside, offset 8 outside.
+    assert w.check_and_record("doc-1", "alice", 93)
+    assert !w.check_and_record("doc-1", "alice", 92)
+    assert w.seen("doc-1", "alice", 92)
+    assert !w.seen("doc-1", "alice", 101)
+    // Advance past the window: everything old is outside now.
+    assert w.check_and_record("doc-1", "alice", 200)
+    assert !w.check_and_record("doc-1", "alice", 100)
+    assert w.check_and_record("doc-1", "alice", 193)
+    assert !w.check_and_record("doc-1", "alice", 192)
+    // Seq 0 / sentinel / invalid peer never recorded.
+    assert !w.check_and_record("doc-1", "alice", 0)
+    assert !w.check_and_record("doc-1", "alice", 18446744073709551614)
+    assert !w.check_and_record("", "alice", 201)
+    assert !w.check_and_record("doc-1", "", 201)
+    // Per-(context, sender) isolation, then the peer cap fails
+    // closed for new peers while tracked peers keep working.
+    assert w.check_and_record("doc-2", "alice", 100)
+    assert w.peer_count() == 2
+    assert !w.check_and_record("doc-1", "bob", 1)
+    assert w.check_and_record("doc-1", "alice", 201)
+    // Persistence preserves dedup across a restart.
+    let restored = must_window(ReplayWindow.from_json(w.to_json()))
+    assert !restored.check_and_record("doc-1", "alice", 201)
+    assert !restored.check_and_record("doc-2", "alice", 100)
+    assert restored.check_and_record("doc-1", "alice", 202)
+    // Crafted persisted state fails closed.
+    assert ReplayWindow.try_with_limits(0, 2) is .Err(_)
+    assert ReplayWindow.try_with_limits(8193, 2) is .Err(_)
+    assert ReplayWindow.try_with_limits(8, 0) is .Err(_)
+    assert ReplayWindow.try_with_limits(8, 4097) is .Err(_)
+    assert ReplayWindow.from_json("{\"version\":1,\"kind\":\"replay_window\",\"window_size\":8,\"max_peers\":2,\"entries\":[{\"context\":\"d\",\"sender\":\"a\",\"highest\":5,\"bits\":[1]},{\"context\":\"d\",\"sender\":\"a\",\"highest\":5,\"bits\":[1]}]}") is .Err(_)
+    assert ReplayWindow.from_json("{\"version\":1,\"kind\":\"replay_window\",\"window_size\":8,\"max_peers\":2,\"entries\":[{\"context\":\"d\",\"sender\":\"a\",\"highest\":5,\"bits\":[0]}]}") is .Err(_)
+    assert ReplayWindow.from_json("{\"version\":1,\"kind\":\"replay_window\",\"window_size\":8,\"max_peers\":2,\"entries\":[{\"context\":\"d\",\"sender\":\"a\",\"highest\":5,\"bits\":[257]}]}") is .Err(_)
+    assert ReplayWindow.from_json("{\"version\":1,\"kind\":\"replay_window\",\"window_size\":8,\"max_peers\":2,\"entries\":[{\"context\":\"d\",\"sender\":\"a\",\"highest\":18446744073709551614,\"bits\":[1]}]}") is .Err(_)
+    assert ReplayWindow.from_json("{\"version\":1,\"kind\":\"replay_window\",\"window_size\":128,\"max_peers\":2,\"entries\":[{\"context\":\"d\",\"sender\":\"a\",\"highest\":5,\"bits\":[1]}]}") is .Err(_)
+}
+
+test "negative envelope v2 replay skew boundary legacy rejected" {
+    let key = fake_signing_key()
+    let window = ReplayWindow.new()
+    let env = must_signed(sign_envelope_v2(key, "g_counter", "alice", "doc-1", 7, 100, "payload"))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env, mut window, 100, 10) is .Ok(_)
+    // Same-context replay of the captured envelope now rejected.
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env, mut window, 100, 10) is .Err(_)
+    // Out-of-order inside the window accepted once.
+    let env6 = must_signed(sign_envelope_v2(key, "g_counter", "alice", "doc-1", 6, 100, "older"))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env6, mut window, 100, 10) is .Ok(_)
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env6, mut window, 100, 10) is .Err(_)
+    // Skew boundary exact on issued_at: now + max_skew passes,
+    // one past fails -- and the failed envelope does not burn its
+    // seq, so the honest retry at a valid clock still verifies.
+    let edge = must_signed(sign_envelope_v2(key, "g_counter", "alice", "doc-1", 8, 110, "edge"))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", edge, mut window, 100, 10) is .Ok(_)
+    let future = must_signed(sign_envelope_v2(key, "g_counter", "alice", "doc-1", 9, 111, "future"))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", future, mut window, 100, 10) is .Err(_)
+    assert !window.seen("doc-1", "alice", 9)
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", future, mut window, 101, 10) is .Ok(_)
+    // Forged envelope (wrong key) does not burn the seq either.
+    let env10 = must_signed(sign_envelope_v2(key, "g_counter", "alice", "doc-1", 10, 100, "ten"))
+    assert verify_envelope_v2("wrong-test-key-0002", "g_counter", "alice", "doc-1", env10, mut window, 100, 10) is .Err(_)
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env10, mut window, 100, 10) is .Ok(_)
+    // Legacy v1 envelope (no seq/issued_at) fails closed on the v2
+    // path, and a v2 envelope fails on the v1 path.
+    let legacy = must_signed(sign_envelope(key, "g_counter", "alice", "doc-1", "payload"))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", legacy, mut window, 100, 10) is .Err(_)
+    assert verify_envelope(key, "g_counter", "alice", "doc-1", env10) is .Err(_)
+    // Seq 0 / sentinel cannot even be signed.
+    assert sign_envelope_v2(key, "g_counter", "alice", "doc-1", 0, 100, "x") is .Err(_)
+    assert sign_envelope_v2(key, "g_counter", "alice", "doc-1", 18446744073709551614, 100, "x") is .Err(_)
+    assert sign_envelope_v2(key, "g_counter", "alice", "doc-1", 11, 18446744073709551614, "x") is .Err(_)
+    // Persisted window still rejects the replay after a restart.
+    let restored = must_window(ReplayWindow.from_json(window.to_json()))
+    assert verify_envelope_v2(key, "g_counter", "alice", "doc-1", env, mut restored, 100, 10) is .Err(_)
+}
+
+test "negative lww signed v2 far future payload cannot poison" {
+    let key = fake_signing_key()
+    let window = ReplayWindow.new()
+    let r = LWWRegister.with_value("a", "real", 100)
+    // Honest issued_at, poisoned payload timestamp: rejected.
+    let evil = LWWRegister.with_value("evil", "poison", 18446744073709551613)
+    let env = must_signed(evil.to_signed_json_v2(key, "doc-1", 1, 100))
+    assert LWWRegister.from_signed_json_v2(key, "evil", "doc-1", env, mut window, 100, 10) is .Err(_)
+    assert r.value() == "real"
+    assert r.set_bounded("next", 105, 100, 10)
+    // Boundary payload timestamp admitted; replay rejected.
+    let edge = LWWRegister.with_value("b", "edge", 110)
+    let edge_env = must_signed(edge.to_signed_json_v2(key, "doc-1", 1, 110))
+    let received = must_lww(LWWRegister.from_signed_json_v2(key, "b", "doc-1", edge_env, mut window, 100, 10))
+    assert received.value() == "edge"
+    assert LWWRegister.from_signed_json_v2(key, "b", "doc-1", edge_env, mut window, 100, 10) is .Err(_)
+    let past = LWWRegister.with_value("b", "past", 111)
+    let past_env = must_signed(past.to_signed_json_v2(key, "doc-1", 2, 100))
+    assert LWWRegister.from_signed_json_v2(key, "b", "doc-1", past_env, mut window, 100, 10) is .Err(_)
+}
+
+test "negative ed25519 envelope v2 replay and far future" {
+    let seed = fake_ed25519_seed(42)
+    let pub_hex = ed25519_public_key_hex(seed)
+    let window = ReplayWindow.new()
+    let env = must_signed(sign_envelope_ed25519_v2(seed, "g_counter", "alice", "doc-1", 3, 100, "payload"))
+    assert verify_envelope_ed25519_v2(pub_hex, "g_counter", "alice", "doc-1", env, mut window, 100, 10) is .Ok(_)
+    assert verify_envelope_ed25519_v2(pub_hex, "g_counter", "alice", "doc-1", env, mut window, 100, 10) is .Err(_)
+    // Far-future issued_at rejected without burning the seq.
+    let future = must_signed(sign_envelope_ed25519_v2(seed, "g_counter", "alice", "doc-1", 4, 111, "future"))
+    assert verify_envelope_ed25519_v2(pub_hex, "g_counter", "alice", "doc-1", future, mut window, 100, 10) is .Err(_)
+    assert verify_envelope_ed25519_v2(pub_hex, "g_counter", "alice", "doc-1", future, mut window, 101, 10) is .Ok(_)
+    // Legacy v1 Ed25519 envelope fails closed on the v2 path.
+    let legacy = must_signed(sign_envelope_ed25519(seed, "g_counter", "alice", "doc-1", "payload"))
+    assert verify_envelope_ed25519_v2(pub_hex, "g_counter", "alice", "doc-1", legacy, mut window, 100, 10) is .Err(_)
+    // Typed LWW: far-future payload timestamp rejected, replay too.
+    let evil = LWWRegister.with_value("alice", "poison", 18446744073709551613)
+    let evil_env = must_signed(evil.to_signed_json_ed25519_v2(seed, "doc-1", 5, 100))
+    assert LWWRegister.from_signed_json_ed25519_v2(pub_hex, "alice", "doc-1", evil_env, mut window, 100, 10) is .Err(_)
+    let honest = LWWRegister.with_value("alice", "real", 110)
+    let honest_env = must_signed(honest.to_signed_json_ed25519_v2(seed, "doc-1", 6, 110))
+    assert must_lww(LWWRegister.from_signed_json_ed25519_v2(pub_hex, "alice", "doc-1", honest_env, mut window, 100, 10)).value() == "real"
+    assert LWWRegister.from_signed_json_ed25519_v2(pub_hex, "alice", "doc-1", honest_env, mut window, 100, 10) is .Err(_)
+}
+
+test "negative signed ack v2 replay rejected" {
+    let key = fake_signing_key()
+    let m = Membership.new()
+    let _ = m.join("a", 0, 1000)
+    let _ = m.join("b", 0, 1000)
+    let _ = m.begin_ack_round()
+    let frontier = Frontier.new()
+    let _ = frontier.observe("a", 1)
+    let window = ReplayWindow.new()
+    let ack_a = must_signed(sign_ack_envelope_v2(key, "a", m.epoch(), m.ack_round(), 1, 10, frontier))
+    assert m.ack_signed_v2(key, ack_a, mut window, 10, 5)
+    // Captured ack replayed in the same round: seq dedup rejects.
+    assert !m.ack_signed_v2(key, ack_a, mut window, 10, 5)
+    // Legacy v1 ack fails closed on the v2 path.
+    let legacy = must_signed(sign_ack_envelope(key, "b", m.epoch(), m.ack_round(), frontier))
+    assert !m.ack_signed_v2(key, legacy, mut window, 10, 5)
+    let ack_b = must_signed(sign_ack_envelope_v2(key, "b", m.epoch(), m.ack_round(), 1, 10, frontier))
+    assert m.ack_signed_v2(key, ack_b, mut window, 10, 5)
+    assert m.stable_frontier(10).get("a") == 1
+}

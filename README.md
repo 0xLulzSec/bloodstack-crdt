@@ -205,6 +205,21 @@ state, so it cannot poison the register and a later legitimate
 write still wins. Concurrent writes are still discarded
 by design — use MV-Register when they must not be.
 
+For a configured bound that travels with the replica, use
+`LwwIngressGuard.try_new(max_skew)`: it latches the highest local
+clock reading it has observed (a regression cannot shrink the
+bound, a sentinel reading is refused) and gates ingress through
+`guard.merge_register(mut r, other, now)`,
+`guard.apply_delta(mut r, delta, now)`, and
+`guard.decode_register(json, now)`. The `*_observed` forms use
+only the latched clock and fail closed on a set write when no
+clock reading was ever observed, so legacy state without clock
+metadata is refused instead of trusted. The guard persists as
+validated JSON (`to_json` / `from_json`). The pure `merge` join
+itself stays total and order-independent — bounding the join by a
+wall clock would break convergence — so the skew bound lives at
+ingress, where untrusted state enters.
+
 ## MV-Register
 
 Multi-value register: concurrent writes are all retained instead of
@@ -436,10 +451,13 @@ document/session id, or epoch+round for acks) into the
 authentication, so an envelope cannot be spliced across types or
 replayed into another document, epoch, or ack round. Context must
 be non-empty — it is the replay boundary, and an empty one is
-refused on both sign and verify. Same-context replay of a state
-envelope remains possible and is harmless for state (merge is
-idempotent and an old state cannot regress a newer one); acks bind
-epoch+round, so a captured ack cannot gate a later round's GC. Relayed
+refused on both sign and verify. The v1 forms below remain for
+compatibility with already-deployed peers; same-context replay
+of a v1 envelope is possible there. The v2 forms (next section)
+bind a sequence number and issue time into the authentication
+and reject replays outright — sign v2 for new deployments. Acks
+bind epoch+round, so a captured ack cannot gate a later round's
+GC. Relayed
 contents are authenticated as the sender's assertion, not as
 each contained dot's origin.
 
@@ -497,6 +515,32 @@ refuses small-order/non-canonical public keys and signature
 points and `S >= L`. Rotate by pinning the new public key and
 re-signing; old envelopes then fail closed. Signed transport
 authenticates origin, it does not encrypt state.
+
+**Envelope v2 (replay window + clock-skew bound).** The v2 forms
+add a per-(context, sender) sequence number and an issue time,
+both covered by the MAC/signature:
+`sign_envelope_v2(key, kind, sender, context, seq, issued_at,
+payload)` / `verify_envelope_v2(key, kind, sender, context,
+envelope, mut window, now, max_skew)`, the Ed25519 mirrors
+`sign_envelope_ed25519_v2` / `verify_envelope_ed25519_v2`, typed
+LWW forms (`to_signed_json_v2` / `from_signed_json_v2` and the
+`_ed25519_v2` pair, which also bound the payload timestamp), and
+ack forms (`sign_ack_envelope_v2` / `view.ack_signed_v2`, plus
+Ed25519 mirrors). Verification is fail-closed and ordered: MAC
+or signature first, then `issued_at` at most `max_skew` ahead of
+`now` (boundary inclusive), and only then is `seq` recorded in
+the `ReplayWindow` — a forged or far-future envelope never burns
+a sequence number the honest envelope still needs. The window is
+a sliding bitmap per (context, sender) (default 1024 sequence
+numbers, 256 peers; `ReplayWindow.try_with_limits` configures
+both, hard-capped): replays and sequence numbers older than the
+window are rejected, out-of-order delivery inside the window is
+accepted exactly once, and a full window refuses new peers
+rather than evicting one (eviction would reopen replay). Persist
+the window (`to_json` / `from_json`, validated on restore) after
+every successful verify — an unpersisted window cannot reject
+replays from before a restart. Legacy v1 envelopes carry no
+seq/issued_at metadata and are rejected by every v2 verify path.
 
 ## Scope and limits
 

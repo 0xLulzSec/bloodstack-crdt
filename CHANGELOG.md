@@ -5,31 +5,34 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Audit 2026-12-31 sentinel hardening (BLOODSTACK-CRDT-01..06,
-  incl. cross-check CRDT01/CRDT02): the top two `u64` values
-  (`MAX-1`/`MAX`) are now exhaustion sentinels for every
-  sequence-like quantity — OR-Set/MV-Register dots and stored
-  seq, RGA node/parent seq and Lamport clock, GC range `hi`,
-  G/PN counter slots, frontier/ack values, LWW timestamps, and
-  membership epoch/ack-round/last-now/lease expiry. One crafted
-  sentinel state previously healed a victim replica's seq to
-  `MAX` on merge, bricking that identity and spreading through
-  `to_json`; sentinels are now rejected at `from_json`, dropped
-  (never adopted) by `merge`/`apply_delta`, refused by
-  `try_to_json`, and never minted by a local write (`MAX-2` is
-  the last admissible value, recovery is replica/view rotation).
-  `Frontier.observe` refuses sentinel seqs and invalid/unbounded
-  replica ids, and `gc`/`gc_acknowledged`/`ack`/`delta_since`
-  require a canonical frontier, so the in-memory paths enforce
-  what the JSON paths already did; `Frontier.minimum` counts
-  duplicate entries inside one frontier once. Signed counters
-  bind the payload replica to the envelope sender even with
-  `expected_sender == ""`, envelope context must be non-empty
-  (the replay boundary), and sentinel ack epoch/round cannot be
-  signed. Existing tests that pinned sentinel acceptance were
-  reversed with justification in place (97 tests).
+- Clock-skew ingress guard and signed-envelope v2, eliminating
+  the far-future LWW legacy-merge and same-context envelope
+  replay limits. `LwwIngressGuard` carries a configured
+  `max_skew` and a latched clock reading; far-future writes are
+  rejected at ingress (merge/delta/decode) without poisoning
+  state, the exact `now + max_skew` boundary is admitted, and a
+  guard that never observed a clock fails closed on legacy set
+  writes. Envelope v2 (HMAC and Ed25519, generic + typed LWW +
+  ack) binds `seq` and `issued_at` into the authentication;
+  verify enforces the skew bound and records `seq` in a
+  persisted, memory-capped `ReplayWindow` (replays and
+  out-of-window sequence numbers rejected, forged/far-future
+  envelopes do not burn sequence numbers, legacy v1 envelopes
+  rejected on the v2 path). Six adversarial tests pin the
+  boundaries (103 tests).
+
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
+
+
+## [0.1.0] - 2027-01-01
+
+### Fixed
 
 - External audit (2026-12-31) regression pins: crafted bare
   `seq: u64::MAX` RgaText state and `1..=MAX` GC ranges are
@@ -210,8 +213,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - G-Counter and PN-Counter with per-replica slots and saturating sums.
@@ -220,5 +221,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - RGA text sequence with Lamport-clocked character nodes and tombstone deletes.
 - Canonical JSON encode/decode for every type, with version and kind checks.
 - Merge commutativity, idempotence, and associativity tests for every type.
+
+### Honest limits
+
+- The unsigned merge/ack paths have no authentication and no
+  path encrypts state: a peer that can write valid state can
+  write wrong state, and merge trusts whatever state it is
+  handed. Signed envelopes authenticate only as far as their
+  key model goes (shared-key HMAC is group authentication; the
+  Ed25519 form needs a trusted per-replica key registry this
+  package does not provide). Values are strings and counters,
+  RGA has no rich-text attributes or undo, and without
+  frontier-gated GC a remove-heavy delta stays tombstone-sized.
+  Nothing here is audited or certified.
 
 Tested with Blood toolchain 0.0.28.
