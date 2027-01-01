@@ -3265,6 +3265,1090 @@ pub fn RgaText.from_json(json: str) -> Result<RgaText, str> {
     .Ok(t)
 }
 
+// ---------- rich-text sequence (marks over an RGA) ----------
+//
+// RichText eliminates the "basic character sequence: no rich-text
+// attributes" limit without changing RgaText's wire form. Characters
+// are the same RgaNode sequence (same deterministic interleaving:
+// concurrent inserts after one parent order by descending
+// (seq, replica)), and formatting is a set of mark operations, each
+// minted with its own dot from the *same* Lamport clock as the
+// characters, so one gc_ranges set covers character and mark dots
+// alike and a dot is never both.
+//
+// A mark targets one character dot and one attribute key. For each
+// (character, key) the winner is the mark with the greatest
+// (seq, replica): a mark minted after seeing a competing mark has a
+// greater Lamport seq and wins causally; concurrent marks break the
+// tie by replica id, deterministically on every replica. An unset is
+// a mark with present=false (a tombstone), not a deletion of the set
+// mark, so concurrent set/unset converge instead of resurrecting by
+// arrival order. Marks target character dots, never ranges, so a
+// concurrent insert inside a bold span does not silently inherit
+// bold: it interleaves deterministically as unmarked text unless the
+// inserter marks it (try_insert_with_marks). Spans are a derived
+// view grouping consecutive visible characters with equal winning
+// attributes.
+//
+// Bounds (fail closed, no eviction): nodes + marks together are
+// capped at max_entries() for minting and ingress; a key is
+// 1..=64 chars of [a-z0-9_-] starting alphanumeric, a value is
+// 1..=1024 bytes with no control characters, and one character
+// carries at most 32 distinct keys ever (set or unset). Oversized,
+// malformed, sentinel-seq, duplicate-dot, or node/mark dot-colliding
+// state is rejected by from_json and dropped -- never adopted -- by
+// merge, exactly like the sentinel policy for the other types.
+//
+// GC (gc / gc_acknowledged, frontier-gated like every type here):
+// deleted characters compact under the RGA subtree rule; a losing
+// mark dominated by the frontier compacts into gc_ranges; a winning
+// unset compacts only when *every* known competing mark for that
+// (character, key) is also dominated, and they compact together, so
+// a stale pre-GC state reintroducing the old set mark is pruned by
+// the retained range and cannot resurrect the attribute; a winning
+// set compacts only once its character is deleted or GC-covered and
+// every competing mark is dominated. Marks on a character that has
+// not arrived yet (orphan target, not GC-covered) are never
+// compacted -- the character may still arrive and need them -- and
+// such a state acks an empty frontier. Compacted dots stay in
+// coalesced gc_ranges (bounded by the same entry cap at ingress and
+// egress), which is the anti-resurrection record; there is no
+// eviction path that forgets a compacted dot.
+
+/// Attribute bounds for RichText marks.
+pub fn max_mark_key_len() -> u64 { 64 }
+pub fn max_mark_value_len() -> u64 { 1024 }
+pub fn max_marks_per_char() -> u64 { 32 }
+
+/// One formatting operation in a RichText: attribute `key` on the
+/// character dot (target_replica, target_seq), set to `value` when
+/// present, unset (tombstone, value empty) when not. The mark's own
+/// dot is (replica, seq) from the shared Lamport clock.
+/// Wire type: it appears in the JSON form of RichText.
+@derive(std.Json)
+pub struct RichMark {
+    pub replica: str
+    pub seq: u64
+    pub target_replica: str
+    pub target_seq: u64
+    pub key: str
+    pub value: str
+    pub present: bool
+}
+
+/// One winning attribute on a character or span, sorted by key.
+@derive(std.Json, std.Eq)
+pub struct RichAttr {
+    pub key: str
+    pub value: str
+}
+
+/// A maximal run of visible text whose characters share the same
+/// winning attributes (sorted by key). Derived view, not wire state.
+pub struct RichSpan {
+    pub text: str
+    pub attrs: Vec<RichAttr>
+}
+
+/// Rich text: an RGA character sequence plus convergent per-character
+/// attribute marks. See the section header for winner, interleaving,
+/// bound, and GC rules.
+@derive(std.Json)
+pub struct RichText {
+    version: u64
+    kind: str
+    replica: str
+    seq: u64
+    nodes: Vec<RgaNode>
+    @std.Json(omit_empty)
+    marks: Vec<RichMark>
+    @std.Json(omit_empty)
+    gc_ranges: Vec<DotRange>
+}
+
+pub fn RichText.new(replica: str) -> RichText {
+    RichText { version: 1, kind: "rich_text", replica: replica.clone(), seq: 0, nodes: Vec.new<RgaNode>(), marks: Vec.new<RichMark>(), gc_ranges: Vec.new<DotRange>() }
+}
+
+pub fn RichText.try_new(replica: str) -> Result<RichText, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(RichText.new(replica))
+}
+
+pub fn RichText.replica(t: RichText) -> str { t.replica.clone() }
+
+fn clone_rich_mark(m: RichMark) -> RichMark {
+    RichMark {
+        replica: m.replica.clone(),
+        seq: m.seq,
+        target_replica: m.target_replica.clone(),
+        target_seq: m.target_seq,
+        key: m.key.clone(),
+        value: m.value.clone(),
+        present: m.present,
+    }
+}
+
+fn copy_rich_marks(marks: Vec<RichMark>) -> Vec<RichMark> {
+    let out = Vec.new<RichMark>()
+    for m in marks { out.push(clone_rich_mark(m)) }
+    out
+}
+
+/// Attribute key shape: [a-z0-9] then [a-z0-9_-], bounded. Keys are
+/// a closed, comparable vocabulary (bold, italic, link, color,
+/// font-size, ...), never free-form control-bearing strings.
+pub fn is_valid_mark_key(key: str) -> bool {
+    if key.is_empty() || key.len() > max_mark_key_len() { return false }
+    let first = true
+    for c in key.chars() {
+        let scalar: u32 = c
+        let alnum = (scalar >= 97 && scalar <= 122) || (scalar >= 48 && scalar <= 57)
+        if first {
+            if !alnum { return false }
+            first = false
+        } else if !alnum && scalar != 95 && scalar != 45 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_mark_value(value: str) -> bool {
+    if value.is_empty() || value.len() > max_mark_value_len() { return false }
+    for c in value.chars() {
+        let scalar: u32 = c
+        if scalar < 32 || scalar == 127 { return false }
+    }
+    true
+}
+
+fn rich_mark_valid(m: RichMark) -> bool {
+    if !is_valid_replica_id(m.replica) || m.seq == 0 || is_sentinel_u64(m.seq) {
+        return false
+    }
+    if !is_valid_replica_id(m.target_replica) || m.target_seq == 0
+        || is_sentinel_u64(m.target_seq) {
+        return false
+    }
+    if !is_valid_mark_key(m.key) { return false }
+    if m.present { valid_mark_value(m.value) } else { m.value.is_empty() }
+}
+
+/// Deterministic same-dot conflict order: the smaller tuple wins on
+/// every replica (only reachable with colliding replica ids or
+/// crafted state; from_json rejects duplicate mark dots outright).
+fn rich_mark_tuple_less(a: RichMark, b: RichMark) -> bool {
+    if a.target_replica != b.target_replica { return a.target_replica < b.target_replica }
+    if a.target_seq != b.target_seq { return a.target_seq < b.target_seq }
+    if a.key != b.key { return a.key < b.key }
+    if a.present != b.present { return !a.present }
+    a.value < b.value
+}
+
+/// Canonical marks: sorted by (replica, seq), one mark per dot,
+/// invalid/sentinel marks dropped.
+fn normalize_rich_marks(marks: Vec<RichMark>) -> Vec<RichMark> {
+    let sorted = copy_rich_marks(marks)
+    sorted.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        if rich_mark_tuple_less(x, y) { return .Less }
+        if rich_mark_tuple_less(y, x) { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<RichMark>()
+    for m in sorted {
+        if !rich_mark_valid(m) { continue }
+        if out.len() > 0 && out[out.len() - 1].replica == m.replica
+            && out[out.len() - 1].seq == m.seq {
+            continue
+        }
+        out.push(clone_rich_mark(m))
+    }
+    out
+}
+
+fn sanitize_rich_marks(marks: Vec<RichMark>) -> Vec<RichMark> {
+    let out = Vec.new<RichMark>()
+    for m in marks {
+        if rich_mark_valid(m) { out.push(clone_rich_mark(m)) }
+    }
+    out
+}
+
+fn prune_rich_marks(marks: Vec<RichMark>, ranges: Vec<DotRange>) -> Vec<RichMark> {
+    let out = Vec.new<RichMark>()
+    for m in marks {
+        if !ranges_cover(ranges, m.replica, m.seq) {
+            out.push(clone_rich_mark(m))
+        }
+    }
+    out
+}
+
+/// Linear merge of two canonical mark lists; a dot on both sides
+/// keeps the smaller tuple, as in normalize_rich_marks.
+fn merge_rich_marks_sorted(a: Vec<RichMark>, b: Vec<RichMark>) -> Vec<RichMark> {
+    let out = Vec.new<RichMark>()
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() && j >= b.len() { break }
+        if j >= b.len() || (i < a.len() && (a[i].replica < b[j].replica
+            || (a[i].replica == b[j].replica && a[i].seq < b[j].seq))) {
+            out.push(clone_rich_mark(a[i]))
+            i = i + 1
+        } else if i >= a.len() || b[j].replica < a[i].replica
+            || (b[j].replica == a[i].replica && b[j].seq < a[i].seq) {
+            out.push(clone_rich_mark(b[j]))
+            j = j + 1
+        } else {
+            let keep = if rich_mark_tuple_less(b[j], a[i]) {
+                clone_rich_mark(b[j])
+            } else {
+                clone_rich_mark(a[i])
+            }
+            out.push(keep)
+            i = i + 1
+            j = j + 1
+        }
+    }
+    out
+}
+
+/// Highest Lamport seq backed by actual nodes, marks, target/parent
+/// dots, and GC ranges, excluding the bare stored clock.
+fn rich_backed_floor(t: RichText) -> u64 {
+    let top = rga_max_seq(t.nodes)
+    for m in t.marks {
+        top = max_u64(top, m.seq)
+        top = max_u64(top, m.target_seq)
+    }
+    for r in t.gc_ranges { top = max_u64(top, r.hi) }
+    top
+}
+
+fn rich_own_floor(t: RichText, replica: str) -> u64 {
+    let top = ranges_max_for(t.gc_ranges, replica)
+    for n in t.nodes {
+        if n.replica == replica { top = max_u64(top, n.seq) }
+        if n.parent_replica == replica { top = max_u64(top, n.parent_seq) }
+    }
+    for m in t.marks {
+        if m.replica == replica { top = max_u64(top, m.seq) }
+        if m.target_replica == replica { top = max_u64(top, m.target_seq) }
+    }
+    top
+}
+
+/// The seq this incarnation mints from, mirroring
+/// rga_effective_seq: a rotated incarnation below an exhausted
+/// floor keeps its restart, a sentinel stored clock is poison.
+fn rich_effective_seq(t: RichText) -> u64 {
+    let backed = rich_backed_floor(t)
+    let global_floor = max_u64(t.seq, backed)
+    if global_floor >= std.u64.MAX - 2 && t.seq < global_floor {
+        max_u64(t.seq, rich_own_floor(t, t.replica))
+    } else if is_sentinel_u64(t.seq) {
+        backed
+    } else {
+        global_floor
+    }
+}
+
+pub fn RichText.duplicate(t: RichText) -> RichText {
+    RichText {
+        version: 1,
+        kind: "rich_text",
+        replica: t.replica.clone(),
+        seq: t.seq,
+        nodes: copy_rga_nodes(t.nodes),
+        marks: copy_rich_marks(t.marks),
+        gc_ranges: copy_ranges(t.gc_ranges),
+    }
+}
+
+/// The character sequence as an RgaText view sharing nodes, ranges,
+/// and the effective clock. Conversion loses marks; RichText is the
+/// richer state.
+pub fn RichText.to_rga_text(t: RichText) -> RgaText {
+    RgaText {
+        version: 1,
+        kind: "rga_text",
+        replica: t.replica.clone(),
+        seq: rich_effective_seq(t),
+        nodes: copy_rga_nodes(t.nodes),
+        gc_ranges: copy_ranges(t.gc_ranges),
+    }
+}
+
+/// Adopt an existing RgaText as unmarked rich text, keeping its
+/// replica, clock, nodes, and GC ranges so dots never collide.
+pub fn RichText.from_rga_text(t: RgaText) -> RichText {
+    RichText {
+        version: 1,
+        kind: "rich_text",
+        replica: t.replica.clone(),
+        seq: t.seq,
+        nodes: sanitize_rga_nodes(t.nodes),
+        marks: Vec.new<RichMark>(),
+        gc_ranges: sanitize_ranges(t.gc_ranges),
+    }
+}
+
+pub fn RichText.with_replica(t: RichText, replica: str) -> RichText {
+    let out = t.duplicate()
+    out.nodes = sanitize_rga_nodes(out.nodes)
+    out.marks = normalize_rich_marks(out.marks)
+    out.gc_ranges = sanitize_ranges(out.gc_ranges)
+    out.replica = replica.clone()
+    out.seq = if replica != t.replica {
+        let backed = rich_backed_floor(out)
+        if backed >= std.u64.MAX - 2 {
+            rich_own_floor(out, replica)
+        } else {
+            max_u64(backed, rich_own_floor(out, replica))
+        }
+    } else {
+        rich_effective_seq(out)
+    }
+    out
+}
+
+pub fn RichText.try_with_replica(t: RichText, replica: str) -> Result<RichText, str> {
+    if !is_valid_replica_id(replica) { return .Err("invalid replica id") }
+    .Ok(t.with_replica(replica))
+}
+
+fn rich_visible(t: RichText) -> Vec<RgaNode> {
+    rga_visible(t.to_rga_text())
+}
+
+pub fn RichText.text(t: RichText) -> str { t.to_rga_text().text() }
+pub fn RichText.len(t: RichText) -> u64 { t.to_rga_text().len() }
+pub fn RichText.is_empty(t: RichText) -> bool { t.len() == 0 }
+pub fn RichText.node_count(t: RichText) -> u64 {
+    prune_rga_nodes(t.nodes, t.gc_ranges).len()
+}
+pub fn RichText.tombstone_count(t: RichText) -> u64 {
+    t.to_rga_text().tombstone_count()
+}
+pub fn RichText.mark_count(t: RichText) -> u64 {
+    prune_rich_marks(t.marks, t.gc_ranges).len()
+}
+pub fn RichText.gc_range_count(t: RichText) -> u64 { t.gc_ranges.len() }
+
+/// Winning mark per (target, key), sorted by (target, key): the
+/// greatest (seq, replica) in each group. GC-covered and invalid
+/// marks never win.
+fn rich_winners(t: RichText) -> Vec<RichMark> {
+    let live = prune_rich_marks(sanitize_rich_marks(t.marks), t.gc_ranges)
+    live.sort_by({ x, y =>
+        if x.target_replica < y.target_replica { return .Less }
+        if x.target_replica > y.target_replica { return .Greater }
+        if x.target_seq < y.target_seq { return .Less }
+        if x.target_seq > y.target_seq { return .Greater }
+        if x.key < y.key { return .Less }
+        if x.key > y.key { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<RichMark>()
+    let i: u64 = 0
+    loop {
+        if i >= live.len() { break }
+        let j = i
+        loop {
+            if j + 1 >= live.len() { break }
+            let next = live[j + 1]
+            if next.target_replica != live[i].target_replica
+                || next.target_seq != live[i].target_seq
+                || next.key != live[i].key {
+                break
+            }
+            j = j + 1
+        }
+        out.push(clone_rich_mark(live[j]))
+        i = j + 1
+    }
+    out
+}
+
+/// First winner index for a target dot in rich_winners order.
+fn rich_winner_start(winners: Vec<RichMark>, replica: str, seq: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = winners.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if winners[mid].target_replica < replica
+            || (winners[mid].target_replica == replica && winners[mid].target_seq < seq) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn rich_attrs_for(winners: Vec<RichMark>, node: RgaNode) -> Vec<RichAttr> {
+    let out = Vec.new<RichAttr>()
+    let i = rich_winner_start(winners, node.replica, node.seq)
+    loop {
+        if i >= winners.len() { break }
+        if winners[i].target_replica != node.replica
+            || winners[i].target_seq != node.seq {
+            break
+        }
+        if winners[i].present {
+            out.push(RichAttr { key: winners[i].key.clone(), value: winners[i].value.clone() })
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn rich_attrs_equal(a: Vec<RichAttr>, b: Vec<RichAttr>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i].key != b[i].key || a[i].value != b[i].value { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Winning attributes of the visible character at index, sorted by
+/// key; empty past the end or when unmarked.
+pub fn RichText.attributes_at(t: RichText, index: u64) -> Vec<RichAttr> {
+    let visible = rich_visible(t)
+    if index >= visible.len() { return Vec.new<RichAttr>() }
+    rich_attrs_for(rich_winners(t), visible[index])
+}
+
+/// Winning value of one attribute at a visible index, .None when
+/// unset, never set, or past the end.
+pub fn RichText.mark_at(t: RichText, index: u64, key: str) -> Option<str> {
+    for attr in t.attributes_at(index) {
+        if attr.key == key { return .Some(attr.value.clone()) }
+    }
+    .None
+}
+
+/// The visible text as maximal spans of equal winning attributes.
+/// Concatenating span texts yields text(); span boundaries are a
+/// pure function of converged state, so replicas agree exactly.
+pub fn RichText.spans(t: RichText) -> Vec<RichSpan> {
+    let visible = rich_visible(t)
+    let winners = rich_winners(t)
+    let out = Vec.new<RichSpan>()
+    let bytes = std.bytes.Bytes.new()
+    let current = Vec.new<RichAttr>()
+    let started = false
+    for node in visible {
+        let attrs = rich_attrs_for(winners, node)
+        if started && !rich_attrs_equal(attrs, current) {
+            let parsed = try bytes.to_str()
+            let text = match parsed { .Ok(v) => v.clone(), .Err(_) => "" }
+            out.push(RichSpan { text: text, attrs: current })
+            bytes = std.bytes.Bytes.new()
+            current = attrs
+        } else if !started {
+            current = attrs
+            started = true
+        }
+        bytes.push_str(node.value)
+    }
+    if started {
+        let parsed = try bytes.to_str()
+        let text = match parsed { .Ok(v) => v.clone(), .Err(_) => "" }
+        out.push(RichSpan { text: text, attrs: current })
+    }
+    out
+}
+
+/// Distinct-key cap check over a mark list: no target carries more
+/// than max_marks_per_char() distinct keys, set or unset.
+fn rich_distinct_keys_ok(marks: Vec<RichMark>) -> bool {
+    let seen = std.Set.new<str>()
+    let counts = std.Map.new<str, u64>()
+    for m in marks {
+        let target = dot_key(m.target_replica, m.target_seq)
+        let pair = "${target.len()}:${target}:${m.key}"
+        if !seen.contains(pair.clone()) {
+            let _ = seen.insert(pair)
+            let prior = match counts.lookup(target.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            if prior + 1 > max_marks_per_char() { return false }
+            counts.insert(target, prior + 1)
+        }
+    }
+    true
+}
+
+fn rich_mintable(t: RichText) -> u64 {
+    let floor = rich_effective_seq(t)
+    if floor <= std.u64.MAX - 2 { (std.u64.MAX - 2) - floor } else { 0 }
+}
+
+fn rich_entry_room(t: RichText, adding: u64) -> bool {
+    let used = saturating_add_u64(t.nodes.len(), t.marks.len())
+    used <= max_entries() && adding <= max_entries() - used
+}
+
+/// Checked insert, as RgaText.try_insert, with the combined
+/// nodes+marks entry cap. Inserted characters are unmarked.
+pub fn RichText.try_insert(mut t: RichText, index: u64, text: str) -> Result<u64, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    let char_count: u64 = 0
+    for _c in text.chars() { char_count = char_count + 1 }
+    if !rich_entry_room(t, char_count) {
+        return .Err("rich_text state full")
+    }
+    let view = t.to_rga_text()
+    let inserted = view.try_insert(index, text)
+    if inserted is .Err(e) { return .Err(e.clone()) }
+    t.nodes = view.nodes
+    t.gc_ranges = view.gc_ranges
+    t.seq = view.seq
+    inserted
+}
+
+pub fn RichText.insert(mut t: RichText, index: u64, text: str) -> bool {
+    t.try_insert(index, text) is .Ok(_)
+}
+
+pub fn RichText.append(mut t: RichText, text: str) -> bool {
+    t.insert(t.len(), text)
+}
+
+pub fn RichText.prepend(mut t: RichText, text: str) -> bool {
+    t.insert(0, text)
+}
+
+fn rich_attrs_input_valid(attrs: Vec<RichAttr>) -> bool {
+    if attrs.len() > max_marks_per_char() { return false }
+    let seen = std.Set.new<str>()
+    for attr in attrs {
+        if !is_valid_mark_key(attr.key) || !valid_mark_value(attr.value) {
+            return false
+        }
+        if seen.contains(attr.key.clone()) { return false }
+        let _ = seen.insert(attr.key.clone())
+    }
+    true
+}
+
+/// Atomic insert of text already carrying attributes: characters and
+/// their marks mint from the shared clock in one checked operation;
+/// any validation, cap, or seq-headroom failure changes nothing.
+pub fn RichText.try_insert_with_marks(mut t: RichText, index: u64, text: str, attrs: Vec<RichAttr>) -> Result<u64, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    if !valid_value(text) { return .Err("text too large") }
+    if !rich_attrs_input_valid(attrs) { return .Err("rich_text attrs invalid") }
+    if index > t.len() { return .Err("insert index past end") }
+    if text.is_empty() { return .Ok(0) }
+    let char_count: u64 = 0
+    for _c in text.chars() { char_count = char_count + 1 }
+    let per_char = 1 + attrs.len()
+    if char_count > max_entries() / per_char
+        || !rich_entry_room(t, char_count * per_char) {
+        return .Err("rich_text state full")
+    }
+    if char_count * per_char > rich_mintable(t) {
+        return .Err("rich_text seq exhausted; rotate replica incarnation")
+    }
+    let floor = rich_effective_seq(t)
+    let inserted = t.try_insert(index, text)
+    if inserted is .Err(e) { return .Err(e.clone()) }
+    // Fresh character dots are floor+1 ..= floor+char_count in order.
+    let fresh = Vec.new<RichMark>()
+    let i: u64 = 0
+    loop {
+        if i >= char_count { break }
+        for attr in attrs {
+            t.seq = t.seq + 1
+            fresh.push(RichMark {
+                replica: t.replica.clone(),
+                seq: t.seq,
+                target_replica: t.replica.clone(),
+                target_seq: floor + 1 + i,
+                key: attr.key.clone(),
+                value: attr.value.clone(),
+                present: true,
+            })
+        }
+        i = i + 1
+    }
+    for m in fresh { t.marks.push(clone_rich_mark(m)) }
+    t.marks = normalize_rich_marks(t.marks)
+    .Ok(char_count)
+}
+
+pub fn RichText.delete(mut t: RichText, index: u64) -> bool {
+    t.delete_range(index, 1) == 1
+}
+
+pub fn RichText.delete_range(mut t: RichText, index: u64, count: u64) -> u64 {
+    let view = t.to_rga_text()
+    let deleted = view.delete_range(index, count)
+    t.nodes = view.nodes
+    t.gc_ranges = view.gc_ranges
+    deleted
+}
+
+/// Shared checked mark minting over a visible range. Atomic: range,
+/// key/value, distinct-key cap, entry cap, and seq headroom are all
+/// validated before the first mark mints.
+fn rich_try_mark(mut t: RichText, index: u64, count: u64, key: str, value: str, present: bool) -> Result<u64, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    if !is_valid_mark_key(key) { return .Err("rich_text mark key invalid") }
+    if present && !valid_mark_value(value) {
+        return .Err("rich_text mark value invalid")
+    }
+    let visible = rich_visible(t)
+    if count == 0 || index >= visible.len() || count > visible.len() - index {
+        return .Err("rich_text mark range past end")
+    }
+    if !rich_entry_room(t, count) { return .Err("rich_text state full") }
+    if count > rich_mintable(t) {
+        return .Err("rich_text seq exhausted; rotate replica incarnation")
+    }
+    // A key new to a character must not push it past the distinct
+    // key cap; re-marking an existing key always fits.
+    let seen = std.Set.new<str>()
+    let counts = std.Map.new<str, u64>()
+    for m in t.marks {
+        if ranges_cover(t.gc_ranges, m.replica, m.seq) { continue }
+        let target = dot_key(m.target_replica, m.target_seq)
+        let pair = "${target.len()}:${target}:${m.key}"
+        if !seen.contains(pair.clone()) {
+            let _ = seen.insert(pair)
+            let prior = match counts.lookup(target.clone()) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            counts.insert(target, prior + 1)
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let node = visible[index + i]
+        let target = dot_key(node.replica, node.seq)
+        let pair = "${target.len()}:${target}:${key}"
+        if !seen.contains(pair) {
+            let prior = match counts.lookup(target) {
+                .Some(v) => v,
+                .None => 0,
+            }
+            if prior + 1 > max_marks_per_char() {
+                return .Err("rich_text too many marks on one character")
+            }
+        }
+        i = i + 1
+    }
+    t.seq = rich_effective_seq(t)
+    let fresh = Vec.new<RichMark>()
+    let j: u64 = 0
+    loop {
+        if j >= count { break }
+        let node = visible[index + j]
+        t.seq = t.seq + 1
+        fresh.push(RichMark {
+            replica: t.replica.clone(),
+            seq: t.seq,
+            target_replica: node.replica.clone(),
+            target_seq: node.seq,
+            key: key.clone(),
+            value: if present { value.clone() } else { "" },
+            present: present,
+        })
+        j = j + 1
+    }
+    for m in fresh { t.marks.push(clone_rich_mark(m)) }
+    t.marks = normalize_rich_marks(t.marks)
+    .Ok(count)
+}
+
+/// Set attribute `key` to `value` on count visible characters from
+/// index, one mark dot per character. Err changes nothing.
+pub fn RichText.try_set_mark(mut t: RichText, index: u64, count: u64, key: str, value: str) -> Result<u64, str> {
+    rich_try_mark(mut t, index, count, key, value, true)
+}
+
+pub fn RichText.set_mark(mut t: RichText, index: u64, count: u64, key: str, value: str) -> bool {
+    t.try_set_mark(index, count, key, value) is .Ok(_)
+}
+
+/// Unset attribute `key` on count visible characters from index,
+/// minting a tombstone mark per character so a concurrent set
+/// converges instead of resurrecting by arrival order.
+pub fn RichText.try_unset_mark(mut t: RichText, index: u64, count: u64, key: str) -> Result<u64, str> {
+    rich_try_mark(mut t, index, count, key, "", false)
+}
+
+pub fn RichText.unset_mark(mut t: RichText, index: u64, count: u64, key: str) -> bool {
+    t.try_unset_mark(index, count, key) is .Ok(_)
+}
+
+/// Ack frontier of this state: per-replica maxima over character
+/// dots, mark dots, and GC ranges. Empty (fail closed) while a
+/// character's parent or a mark's target character is missing and
+/// not GC-covered: the state is provably partial, and acking it
+/// would let delta/GC skip data that never arrived.
+pub fn RichText.frontier(t: RichText) -> Frontier {
+    let nodes = prune_rga_nodes(sanitize_rga_nodes(t.nodes), t.gc_ranges)
+    for n in nodes {
+        if n.parent_seq != 0
+            && rga_node_index(nodes, n.parent_replica, n.parent_seq) >= nodes.len()
+            && !ranges_cover(t.gc_ranges, n.parent_replica, n.parent_seq) {
+            return Frontier.new()
+        }
+    }
+    let marks = prune_rich_marks(sanitize_rich_marks(t.marks), t.gc_ranges)
+    for m in marks {
+        if rga_node_index(nodes, m.target_replica, m.target_seq) >= nodes.len()
+            && !ranges_cover(t.gc_ranges, m.target_replica, m.target_seq) {
+            return Frontier.new()
+        }
+    }
+    let base = t.to_rga_text().frontier()
+    let sorted = normalize_rich_marks(marks)
+    let mark_max = Vec.new<CountEntry>()
+    for m in sorted {
+        if mark_max.len() > 0 && mark_max[mark_max.len() - 1].replica == m.replica {
+            mark_max[mark_max.len() - 1].value = max_u64(mark_max[mark_max.len() - 1].value, m.seq)
+        } else {
+            mark_max.push(CountEntry { replica: m.replica.clone(), value: m.seq })
+        }
+    }
+    Frontier { entries: merge_counts(base.entries, mark_max) }
+}
+
+/// Frontier-gated tombstone GC for characters and marks; see the
+/// section header for the exact candidate rules. Returns how many
+/// character nodes plus marks were compacted into gc_ranges. An
+/// empty or non-canonical frontier compacts nothing. Over-claiming
+/// acks is a caller bug, as with every gc here: a concurrent mark
+/// the frontier claims was applied but that arrives later with a
+/// seq above the compacted winner still wins by the winner rule,
+/// and one at or below it is exactly what the ack asserted away.
+pub fn RichText.gc(mut t: RichText, frontier: Frontier) -> u64 {
+    if frontier.is_empty() || !frontier_canonical_valid(frontier.entries) {
+        return 0
+    }
+    t.marks = prune_rich_marks(normalize_rich_marks(t.marks), t.gc_ranges)
+    let view = t.to_rga_text()
+    let compacted_chars = view.gc(frontier)
+    t.nodes = view.nodes
+    t.gc_ranges = view.gc_ranges
+    t.marks = prune_rich_marks(t.marks, t.gc_ranges)
+    // Group marks by (target, key) in winner order.
+    let grouped = copy_rich_marks(t.marks)
+    grouped.sort_by({ x, y =>
+        if x.target_replica < y.target_replica { return .Less }
+        if x.target_replica > y.target_replica { return .Greater }
+        if x.target_seq < y.target_seq { return .Less }
+        if x.target_seq > y.target_seq { return .Greater }
+        if x.key < y.key { return .Less }
+        if x.key > y.key { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        .Equal
+    })
+    let nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    let ranges = copy_ranges(t.gc_ranges)
+    let compacted_marks: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= grouped.len() { break }
+        let j = i
+        loop {
+            if j + 1 >= grouped.len() { break }
+            let next = grouped[j + 1]
+            if next.target_replica != grouped[i].target_replica
+                || next.target_seq != grouped[i].target_seq
+                || next.key != grouped[i].key {
+                break
+            }
+            j = j + 1
+        }
+        // Group is grouped[i..=j]; winner is grouped[j].
+        let all_dominated = true
+        let k = i
+        loop {
+            if k > j { break }
+            if !frontier.dominates(grouped[k].replica, grouped[k].seq) {
+                all_dominated = false
+                break
+            }
+            k = k + 1
+        }
+        let target_idx = rga_node_index(nodes, grouped[i].target_replica, grouped[i].target_seq)
+        let target_present = target_idx < nodes.len()
+        let target_deleted = target_present && nodes[target_idx].deleted
+        let target_gc_covered = !target_present
+            && ranges_cover(t.gc_ranges, grouped[i].target_replica, grouped[i].target_seq)
+        let winner = grouped[j]
+        let winner_candidate = all_dominated && (
+            (!winner.present && (target_present || target_gc_covered))
+            || (winner.present && (target_deleted || target_gc_covered))
+        )
+        let k2 = i
+        loop {
+            if k2 > j { break }
+            let is_winner = k2 == j
+            let candidate = if is_winner {
+                winner_candidate
+            } else {
+                frontier.dominates(grouped[k2].replica, grouped[k2].seq)
+            }
+            if candidate {
+                ranges.push(DotRange {
+                    replica: grouped[k2].replica.clone(),
+                    lo: grouped[k2].seq,
+                    hi: grouped[k2].seq,
+                })
+                compacted_marks = compacted_marks + 1
+            }
+            k2 = k2 + 1
+        }
+        i = j + 1
+    }
+    if compacted_marks > 0 {
+        t.gc_ranges = normalize_ranges(ranges)
+        t.marks = prune_rich_marks(t.marks, t.gc_ranges)
+        t.nodes = prune_rga_nodes(t.nodes, t.gc_ranges)
+    }
+    t.seq = rich_effective_seq(t)
+    compacted_chars + compacted_marks
+}
+
+/// GC gated on every member's ack frontier; no acks -> no GC.
+pub fn RichText.gc_acknowledged(mut t: RichText, acks: Vec<Frontier>) -> u64 {
+    if acks.is_empty() { return 0 }
+    t.gc(Frontier.minimum(acks))
+}
+
+pub fn RichText.merge(mut t: RichText, other: RichText) {
+    let was_rotated = rich_backed_floor(t) >= std.u64.MAX - 2
+        && t.seq < rich_backed_floor(t)
+    let other_clean = RichText {
+        version: 1,
+        kind: "rich_text",
+        replica: other.replica.clone(),
+        seq: other.seq,
+        nodes: sanitize_rga_nodes(other.nodes),
+        marks: normalize_rich_marks(other.marks),
+        gc_ranges: sanitize_ranges(other.gc_ranges),
+    }
+    let peer_backed = rich_backed_floor(other_clean)
+    let peer_seq = if is_sentinel_u64(other.seq)
+        || (other.seq >= std.u64.MAX - 2 && peer_backed < other.seq) {
+        rich_effective_seq(t)
+    } else {
+        other.seq
+    }
+    t.nodes = sanitize_rga_nodes(t.nodes)
+    t.marks = normalize_rich_marks(t.marks)
+    t.gc_ranges = merge_ranges(sanitize_ranges(t.gc_ranges), other_clean.gc_ranges)
+    let merged_nodes = merge_rga_nodes_sorted(
+        normalize_rga_nodes(t.nodes),
+        normalize_rga_nodes(other_clean.nodes),
+    )
+    t.nodes = prune_rga_nodes(merged_nodes, t.gc_ranges)
+    let merged_marks = merge_rich_marks_sorted(t.marks, other_clean.marks)
+    let kept = Vec.new<RichMark>()
+    for m in prune_rich_marks(merged_marks, t.gc_ranges) {
+        // A mark dot colliding with a character dot is crafted
+        // state (from_json rejects it); drop the mark, never the
+        // character, deterministically in both merge directions.
+        if rga_node_index(t.nodes, m.replica, m.seq) >= t.nodes.len() {
+            kept.push(clone_rich_mark(m))
+        }
+    }
+    t.marks = kept
+    t.seq = if was_rotated {
+        rich_effective_seq(t)
+    } else if is_sentinel_u64(t.seq) {
+        max_u64(peer_seq, rich_backed_floor(t))
+    } else {
+        max_u64(peer_seq, max_u64(t.seq, rich_backed_floor(t)))
+    }
+}
+
+pub fn RichText.merged(t: RichText, other: RichText) -> RichText {
+    let out = t.duplicate()
+    out.merge(other)
+    out
+}
+
+pub fn RichText.equals(t: RichText, other: RichText) -> bool {
+    if !ranges_equal(t.gc_ranges, other.gc_ranges) { return false }
+    if !t.to_rga_text().equals(other.to_rga_text()) { return false }
+    let a = prune_rich_marks(normalize_rich_marks(t.marks), t.gc_ranges)
+    let b = prune_rich_marks(normalize_rich_marks(other.marks), other.gc_ranges)
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i].replica != b[i].replica || a[i].seq != b[i].seq
+            || a[i].target_replica != b[i].target_replica
+            || a[i].target_seq != b[i].target_seq
+            || a[i].key != b[i].key || a[i].value != b[i].value
+            || a[i].present != b[i].present {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn rich_canonical(t: RichText) -> RichText {
+    let out = t.duplicate()
+    out.nodes = prune_rga_nodes(normalize_rga_nodes(out.nodes), out.gc_ranges)
+    out.gc_ranges = normalize_ranges(out.gc_ranges)
+    out.nodes = prune_rga_nodes(out.nodes, out.gc_ranges)
+    out.marks = prune_rich_marks(normalize_rich_marks(out.marks), out.gc_ranges)
+    out
+}
+
+pub fn RichText.to_json(t: RichText) -> str {
+    std.json.encode(rich_canonical(t))
+}
+
+/// Canonical replicated-state JSON: local replica blanked and seq
+/// reduced to the replicated maximum. Comparison only.
+pub fn RichText.canonical_json(t: RichText) -> str {
+    let out = rich_canonical(t)
+    out.replica = ""
+    out.seq = rich_backed_floor(out)
+    std.json.encode(out)
+}
+
+fn rich_nodes_valid(nodes: Vec<RgaNode>) -> bool {
+    for n in nodes {
+        if !is_valid_replica_id(n.replica) || n.seq == 0
+            || is_sentinel_u64(n.seq) || is_sentinel_u64(n.parent_seq) {
+            return false
+        }
+        if !single_scalar(n.value) { return false }
+        if (n.parent_seq == 0) != n.parent_replica.is_empty() { return false }
+        if n.parent_seq != 0 && !is_valid_replica_id(n.parent_replica) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn RichText.try_to_json(t: RichText) -> Result<str, str> {
+    if !is_valid_replica_id(t.replica) { return .Err("invalid replica id") }
+    if is_sentinel_u64(t.seq) { return .Err("rich_text seq exhausted; rotate replica incarnation") }
+    if saturating_add_u64(t.nodes.len(), t.marks.len()) > max_entries()
+        || !ranges_valid(t.gc_ranges)
+        || !rich_nodes_valid(t.nodes)
+        || !rich_distinct_keys_ok(sanitize_rich_marks(t.marks)) {
+        return .Err("rich_text state too large or invalid to round-trip")
+    }
+    for m in t.marks {
+        if !rich_mark_valid(m) {
+            return .Err("rich_text state too large or invalid to round-trip")
+        }
+    }
+    let estimate = ranges_json_estimate(t.gc_ranges, 256 + json_escaped_len(t.replica))
+    for n in t.nodes {
+        estimate = saturating_add_u64(estimate, 80)
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.parent_replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(n.value))
+        estimate = saturating_add_u64(estimate, digits_u64(n.seq))
+        estimate = saturating_add_u64(estimate, digits_u64(n.parent_seq))
+        if estimate_too_large(estimate) {
+            return .Err("rich_text state too large to round-trip")
+        }
+    }
+    for m in t.marks {
+        estimate = saturating_add_u64(estimate, 110)
+        estimate = saturating_add_u64(estimate, json_escaped_len(m.replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(m.target_replica))
+        estimate = saturating_add_u64(estimate, json_escaped_len(m.key))
+        estimate = saturating_add_u64(estimate, json_escaped_len(m.value))
+        estimate = saturating_add_u64(estimate, digits_u64(m.seq))
+        estimate = saturating_add_u64(estimate, digits_u64(m.target_seq))
+        if estimate_too_large(estimate) {
+            return .Err("rich_text state too large to round-trip")
+        }
+    }
+    if estimate_too_large(estimate) {
+        return .Err("rich_text state too large to round-trip")
+    }
+    checked_json(t.to_json())
+}
+
+pub fn RichText.from_json(json: str) -> Result<RichText, str> {
+    if json_too_large(json) { return .Err("rich_text JSON too large") }
+    let parsed = try std.json.decode<RichText>(json)
+    if parsed is .Err(_) { return .Err("invalid rich_text JSON") }
+    let t = match parsed { .Ok(v) => v, .Err(_) => RichText.new("invalid") }
+    if t.version != 1 || t.kind != "rich_text" {
+        return .Err("unsupported rich_text version or kind")
+    }
+    if !is_valid_replica_id(t.replica) { return .Err("rich_text replica invalid") }
+    if is_sentinel_u64(t.seq) { return .Err("rich_text seq exhausted") }
+    if saturating_add_u64(t.nodes.len(), t.marks.len()) > max_entries() {
+        return .Err("rich_text state too large")
+    }
+    if !ranges_valid(t.gc_ranges) { return .Err("rich_text gc range invalid") }
+    if !rich_nodes_valid(t.nodes) { return .Err("rich_text node invalid") }
+    for m in t.marks {
+        if !rich_mark_valid(m) { return .Err("rich_text mark invalid") }
+    }
+    if !rich_distinct_keys_ok(t.marks) {
+        return .Err("rich_text too many marks on one character")
+    }
+    // Duplicate mark dots and mark dots colliding with character
+    // dots are crafted state: one dot, one event, from the shared
+    // clock. Reject, do not canonicalize the conflict away.
+    let sorted_marks = copy_rich_marks(t.marks)
+    sorted_marks.sort_by({ x, y =>
+        if x.replica < y.replica { return .Less }
+        if x.replica > y.replica { return .Greater }
+        if x.seq < y.seq { return .Less }
+        if x.seq > y.seq { return .Greater }
+        .Equal
+    })
+    let nodes = normalize_rga_nodes(t.nodes)
+    let i: u64 = 0
+    loop {
+        if i >= sorted_marks.len() { break }
+        if i > 0 && sorted_marks[i].replica == sorted_marks[i - 1].replica
+            && sorted_marks[i].seq == sorted_marks[i - 1].seq {
+            return .Err("rich_text duplicate mark dot")
+        }
+        if rga_node_index(nodes, sorted_marks[i].replica, sorted_marks[i].seq) < nodes.len() {
+            return .Err("rich_text mark dot collides with character dot")
+        }
+        i = i + 1
+    }
+    t.gc_ranges = normalize_ranges(t.gc_ranges)
+    t.nodes = prune_rga_nodes(nodes, t.gc_ranges)
+    t.marks = prune_rich_marks(normalize_rich_marks(t.marks), t.gc_ranges)
+    t.seq = rich_effective_seq(t)
+    .Ok(t)
+}
+
 // ---------- delta sync ----------
 
 // A delta is a sparse state of the same type: applying it is merge.
@@ -3589,6 +4673,68 @@ pub fn RgaText.delta_since_state(t: RgaText, peer: RgaText) -> RgaText {
 }
 
 pub fn RgaText.apply_delta(mut t: RgaText, delta: RgaText) { t.merge(delta) }
+/// Rich delta: characters as RgaText.delta_since, marks above the
+/// frontier plus every winning unset tombstone (an unset must reach
+/// a peer whose ack over-claimed it, like a delete tombstone), and
+/// all GC ranges.
+pub fn RichText.delta_since(t: RichText, frontier_in: Frontier) -> RichText {
+    let frontier = frontier_or_empty(frontier_in)
+    let view_delta = t.to_rga_text().delta_since(frontier)
+    let winners = rich_winners(t)
+    let unset_dots = std.Set.new<str>()
+    for w in winners {
+        if !w.present {
+            let _ = unset_dots.insert(dot_key(w.replica, w.seq))
+        }
+    }
+    let marks = Vec.new<RichMark>()
+    for m in normalize_rich_marks(t.marks) {
+        if m.seq > frontier.get(m.replica)
+            || unset_dots.contains(dot_key(m.replica, m.seq)) {
+            marks.push(clone_rich_mark(m))
+        }
+    }
+    RichText {
+        version: 1,
+        kind: "rich_text",
+        replica: t.replica.clone(),
+        seq: if is_sentinel_u64(t.seq) { 0 } else { t.seq },
+        nodes: view_delta.nodes,
+        marks: marks,
+        gc_ranges: sanitize_ranges(t.gc_ranges),
+    }
+}
+
+/// Exact rich difference against the peer's actual state: characters
+/// as RgaText.delta_since_state, marks the peer lacks and has not
+/// GC-compacted, and ranges the peer lacks.
+pub fn RichText.delta_since_state(t: RichText, peer: RichText) -> RichText {
+    let view_delta = t.to_rga_text().delta_since_state(peer.to_rga_text())
+    let peer_ranges = sanitize_ranges(peer.gc_ranges)
+    let held = std.Set.new<str>()
+    for m in sanitize_rich_marks(peer.marks) {
+        let _ = held.insert(dot_key(m.replica, m.seq))
+    }
+    let marks = Vec.new<RichMark>()
+    for m in normalize_rich_marks(t.marks) {
+        if !held.contains(dot_key(m.replica, m.seq))
+            && !ranges_cover(peer_ranges, m.replica, m.seq) {
+            marks.push(clone_rich_mark(m))
+        }
+    }
+    RichText {
+        version: 1,
+        kind: "rich_text",
+        replica: t.replica.clone(),
+        seq: if is_sentinel_u64(t.seq) { 0 } else { t.seq },
+        nodes: view_delta.nodes,
+        marks: marks,
+        gc_ranges: ranges_not_in(sanitize_ranges(t.gc_ranges), peer_ranges),
+    }
+}
+
+pub fn RichText.apply_delta(mut t: RichText, delta: RichText) { t.merge(delta) }
+
 
 // ---------- membership, leases, and ack frontiers ----------
 
@@ -4470,6 +5616,24 @@ pub fn RgaText.from_signed_json(key: str, expected_sender: str, context: str, en
     .Ok(t)
 }
 
+
+pub fn RichText.to_signed_json(t: RichText, key: str, context: str) -> Result<str, str> {
+    sign_state(key, "rich_text", t.replica, context, t.try_to_json())
+}
+pub fn RichText.from_signed_json(key: str, expected_sender: str, context: str, envelope_json: str) -> Result<RichText, str> {
+    let payload = verify_envelope(key, "rich_text", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = RichText.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let t = match state { .Ok(v) => v.duplicate(), .Err(_) => RichText.new("invalid") }
+    let sender = signed_envelope_sender(envelope_json)
+    let sender_id = match sender { .Ok(v) => v.clone(), .Err(_) => "" }
+    if t.replica() != sender_id {
+        return .Err("signed rich_text replica mismatch")
+    }
+    .Ok(t)
+}
+
 fn ack_context(epoch: u64, round: u64) -> str {
     "epoch:${epoch}:round:${round}"
 }
@@ -4851,6 +6015,22 @@ pub fn RgaText.from_signed_json_ed25519(public_key_hex: str, expected_sender: st
     let t = match state { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("invalid") }
     if t.replica() != expected_sender {
         return .Err("signed rga_text replica mismatch")
+    }
+    .Ok(t)
+}
+
+
+pub fn RichText.to_signed_json_ed25519(t: RichText, seed: [u8; 32], context: str) -> Result<str, str> {
+    sign_state_ed25519(seed, "rich_text", t.replica, context, t.try_to_json())
+}
+pub fn RichText.from_signed_json_ed25519(public_key_hex: str, expected_sender: str, context: str, envelope_json: str) -> Result<RichText, str> {
+    let payload = verify_envelope_ed25519(public_key_hex, "rich_text", expected_sender, context, envelope_json)
+    if payload is .Err(e) { return .Err(e.clone()) }
+    let state = RichText.from_json(match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+    if state is .Err(e) { return .Err(e.clone()) }
+    let t = match state { .Ok(v) => v.duplicate(), .Err(_) => RichText.new("invalid") }
+    if t.replica() != expected_sender {
+        return .Err("signed rich_text replica mismatch")
     }
     .Ok(t)
 }
@@ -6650,6 +7830,44 @@ pub fn RgaText.merge_sealed(mut t: RgaText, allowlist: PeerAllowlist, recipient:
     true
 }
 
+
+
+pub fn RichText.to_authenticated_merge_json(t: RichText, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
+    if t.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = t.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    sign_authenticated_envelope(allowlist, mut sender_state, seed, "rich_text", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn RichText.merge_authenticated(mut t: RichText, allowlist: PeerAllowlist, context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let verified = verify_authenticated_payload(allowlist, "rich_text", context, envelope_json, now, max_skew)
+    if verified is .Err(_) { return false }
+    let auth = match verified { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = RichText.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => RichText.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    t.merge(other)
+    true
+}
+pub fn RichText.to_sealed_merge_json(t: RichText, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], recipient: str, ephemeral_seed: [u8; 32], nonce: [u8; 12], issued_at: u64) -> Result<str, str> {
+    if t.replica != sender_state.sender { return .Err("merge sender identity mismatch") }
+    let payload = t.try_to_json()
+    if payload is .Err(e) { return .Err(e.clone()) }
+    seal_envelope(allowlist, mut sender_state, seed, recipient, ephemeral_seed, nonce, "rich_text", issued_at, match payload { .Ok(v) => v.clone(), .Err(_) => "" })
+}
+pub fn RichText.merge_sealed(mut t: RichText, allowlist: PeerAllowlist, recipient: str, recipient_secret: [u8; 32], context: str, envelope_json: str, mut window: ReplayWindow, now: u64, max_skew: u64) -> bool {
+    let opened = open_sealed_payload(allowlist, recipient, recipient_secret, "rich_text", context, envelope_json, now, max_skew)
+    if opened is .Err(_) { return false }
+    let auth = match opened { .Ok(v) => v, .Err(_) => authenticated_payload_empty() }
+    let state = RichText.from_json(auth.payload)
+    if state is .Err(_) { return false }
+    let other = match state { .Ok(v) => v.duplicate(), .Err(_) => RichText.new("invalid") }
+    if other.replica() != auth.sender { return false }
+    if !window.check_and_record(context, auth.sender, auth.seq) { return false }
+    t.merge(other)
+    true
+}
 
 pub fn LWWRegister.to_authenticated_merge_json(r: LWWRegister, allowlist: PeerAllowlist, mut sender_state: MergeSender, seed: [u8; 32], issued_at: u64) -> Result<str, str> {
     if !r.is_set() { return .Err("lww_register unset has no writer to sign as") }

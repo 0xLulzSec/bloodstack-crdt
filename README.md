@@ -2,7 +2,8 @@
 
 Conflict-free replicated data types (CRDTs) for **Blood Lang**, written
 in pure Blood with no dependencies: a G-Counter, a PN-Counter, an
-LWW-Register, an MV-Register, an OR-Set, and an RGA text sequence. Replicas edit
+LWW-Register, an MV-Register, an OR-Set, an RGA text sequence,
+and a rich-text sequence with convergent attribute marks. Replicas edit
 offline, exchange state (or deltas) as JSON, and merge in any order, any
 number of times, converging on the same value without coordination. A
 membership/lease layer collects the ack frontiers that delta sync and
@@ -55,7 +56,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 ```
 
 Inside this package the `bloodstack_crdt.` prefix can be dropped, as
-in `main.blood`, which runs all five types end to end.
+in `main.blood`, which runs the core types end to end.
 
 ## Concepts
 
@@ -125,7 +126,10 @@ RGA GC compacts a deleted node only when its whole subtree is
 compacting with it (children anchor on their parent), so a deleted
 suffix chain — or a deleted parent cycle in crafted state —
 collapses in one call, while deleted ancestors of a live character
-are kept.
+are kept. RichText GC additionally compacts losing marks below the
+frontier, and a winning unset only together with every known
+competing mark, so a stale pre-GC set mark is pruned by the retained
+range and cannot resurrect the attribute (see Rich text).
 
 ## G-Counter
 
@@ -329,6 +333,81 @@ siblings degrades.
 ```json
 {"version":1,"kind":"rga_text","replica":"phone","seq":4,"nodes":[{"replica":"laptop","seq":4,"parent_replica":"phone","parent_seq":1,"value":"X","deleted":false},{"replica":"phone","seq":1,"parent_replica":"","parent_seq":0,"value":"c","deleted":false},{"replica":"phone","seq":2,"parent_replica":"phone","parent_seq":1,"value":"a","deleted":false},{"replica":"phone","seq":3,"parent_replica":"phone","parent_seq":2,"value":"t","deleted":false},{"replica":"phone","seq":4,"parent_replica":"phone","parent_seq":1,"value":"Y","deleted":false}]}
 ```
+
+## Rich text
+
+`RichText` is the RGA character sequence plus convergent
+per-character attribute marks (bold, italic, link, color, …),
+eliminating the plain-RGA "no rich-text attributes" limit without
+changing `RgaText`'s wire form. Characters interleave exactly as in
+RGA — concurrent inserts after one anchor order by descending
+`(seq, replica)` — and each mark mints its own dot from the same
+Lamport clock, targeting one character dot and one attribute key.
+For each `(character, key)` the winner is the mark with the greatest
+`(seq, replica)`: a mark minted after seeing a competitor wins
+causally, concurrent marks break the tie by replica id on every
+replica. Unsetting mints a tombstone mark, so concurrent set/unset
+converge instead of resurrecting by arrival order. Marks target
+character dots, never ranges, so a concurrent insert inside a bold
+span interleaves deterministically as unmarked text unless the
+inserter marks it with `try_insert_with_marks`. `spans()` derives
+maximal runs of equal winning attributes; concatenating span texts
+yields `text()`.
+
+```blood
+let doc = RichText.new("phone")
+doc.append("hello world")
+doc.set_mark(0, 5, "bold", "true")
+doc.set_mark(6, 5, "link", "https://example.com")
+assert doc.spans()[0].text == "hello"
+assert doc.mark_at(6, "link") is .Some(_)
+doc.unset_mark(0, 5, "bold")
+```
+
+| Call | Effect |
+|---|---|
+| `RichText.new(replica)` / `try_new` | Empty rich text for a writer |
+| `t.insert` / `append` / `prepend` / `try_insert` | Unmarked character insert, as RGA |
+| `t.try_insert_with_marks(index, text, attrs)` | Atomic insert carrying attributes |
+| `t.set_mark(index, count, key, value)` / `try_set_mark` | Set an attribute on a visible range |
+| `t.unset_mark(index, count, key)` / `try_unset_mark` | Tombstone an attribute on a range |
+| `t.attributes_at(index)` / `t.mark_at(index, key)` | Winning attributes / one value |
+| `t.spans()` | Maximal equal-attribute runs, attrs sorted by key |
+| `t.delete` / `delete_range` / `text` / `len` | As RGA |
+| `t.mark_count()` / `t.tombstone_count()` / `t.gc_range_count()` | State size |
+| `t.gc(frontier)` / `t.gc_acknowledged(acks)` | Frontier-gated character + mark GC |
+| `t.frontier()` | Honest ack; empty while a parent/mark target is missing |
+| `t.delta_since` / `delta_since_state` / `apply_delta` | Delta sync (winning unsets always ride) |
+| `t.merge(other)` / `t.merged(other)` / `equals` | Union of characters and marks |
+| `t.to_json()` / `RichText.from_json(json)` | State exchange |
+| `RichText.from_rga_text(t)` / `t.to_rga_text()` | Adopt / drop to plain RGA, dots kept |
+
+Bounds are fail-closed with no eviction: characters plus marks
+together are capped at `max_entries()` for minting and ingress, a
+key is 1–64 chars of `[a-z0-9_-]` starting alphanumeric
+(`is_valid_mark_key`), a value is 1–1024 bytes with no control
+characters, and one character carries at most 32 distinct keys ever
+(`max_marks_per_char()`). `from_json` rejects malformed keys/values,
+sentinel seqs, duplicate mark dots, and mark dots colliding with
+character dots; `merge` drops invalid marks instead of adopting
+them. Every `try_*` form validates range, key/value, caps, and seq
+headroom before minting, so a failure changes nothing.
+
+GC is frontier-gated like every type here. Deleted characters
+compact under the RGA subtree rule; a losing mark dominated by the
+frontier compacts into `gc_ranges`; a winning unset compacts only
+when every known competing mark for that `(character, key)` is also
+dominated, and they compact together, so a stale pre-GC state
+reintroducing the old set mark is pruned by the retained range and
+cannot resurrect the attribute; a winning set compacts only once
+its character is deleted or GC-covered. Marks whose target
+character has not arrived yet are never compacted, and such a state
+acks an empty frontier. Compacted dots stay in coalesced ranges —
+the anti-resurrection record — bounded by the same entry cap at
+ingress and egress; nothing is ever evicted. Over-claiming acks
+remains a caller bug, as with all GC here. Signed (HMAC/Ed25519),
+authenticated, and sealed merge forms exist for `RichText` exactly
+as for the other types, under kind `rich_text`.
 
 ## Delta sync
 
@@ -612,8 +691,10 @@ still carries every live tombstone (see above); without GC, a
 remove-heavy set's delta stays tombstone-sized. Tombstones stay in
 state until frontier-gated GC compacts them into ranges.
 Values are strings and counters — compose richer documents from
-several CRDTs, one per field, merging each on its own. The RGA is a
-basic character sequence: no rich-text attributes, no undo. The
+several CRDTs, one per field, merging each on its own. `RichText`
+adds convergent attribute marks over the RGA sequence; there is
+still no undo, and marks are per-character attributes, not embedded
+objects or block structure. The
 unsigned paths have no authentication and do not encrypt
 state: a peer that can write valid state can still write *wrong*
 state (the drift bound and size limits bound the damage, they do

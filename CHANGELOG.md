@@ -7,6 +7,32 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Added
 
+- Rich-text CRDT with safe tombstone GC, eliminating the
+  "basic character sequence: no rich-text attributes" limit.
+  `RichText` keeps RGA character interleaving and adds per-character
+  attribute marks minted from the same Lamport clock: winner per
+  (character, key) is the greatest (seq, replica), unset is a
+  tombstone mark, concurrent inserts inside a marked span interleave
+  deterministically unmarked unless inserted with
+  `try_insert_with_marks`, and `spans()` derives maximal
+  equal-attribute runs. Fail-closed bounds: characters+marks capped
+  at `max_entries()`, keys `[a-z0-9_-]` ≤64, values ≤1024 bytes
+  without control characters, ≤32 distinct keys per character;
+  crafted JSON (bad key/value, sentinel, duplicate or
+  character-colliding mark dot) is rejected and invalid marks are
+  dropped on merge. Frontier-gated GC compacts deleted characters
+  (RGA subtree rule), losing marks, and winning unsets only together
+  with every known competing mark into retained `gc_ranges`, so a
+  stale pre-GC set mark cannot resurrect an attribute; orphan-target
+  marks are never compacted and ack an empty frontier. Delta sync,
+  HMAC/Ed25519 signed, authenticated, and sealed merge forms cover
+  `RichText` under kind `rich_text`. Nine adversarial tests
+  (concurrent marks/interleaving, set-vs-unset, crafted JSON, atomic
+  caps, GC anti-resurrection, orphan marks, delta, signed/sealed)
+  pin the behaviour (118 tests).
+
+### Added
+
 - Authenticated + sealed merge, eliminating the no-registry and
   no-encryption limits. `PeerAllowlist` enrols per-peer Ed25519
   signing + X25519 encryption keys fail-closed (empty admits

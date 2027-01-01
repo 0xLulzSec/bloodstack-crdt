@@ -25,6 +25,12 @@ fn must_rga(r: Result<RgaText, str>) -> RgaText {
     match r { .Ok(v) => v.duplicate(), .Err(_) => RgaText.new("unreachable") }
 }
 
+
+fn must_rich(r: Result<RichText, str>) -> RichText {
+    assert r is .Ok(_)
+    match r { .Ok(v) => v.duplicate(), .Err(_) => RichText.new("unreachable") }
+}
+
 // ---------- G-Counter ----------
 
 test "g-counter increments and value" {
@@ -3109,4 +3115,304 @@ test "negative sealed nonce ephemeral reuse and zero key material refused" {
     assert MergeSender.from_json("{\"version\":1,\"kind\":\"merge_sender\",\"sender\":\"alice\",\"context\":\"doc-1\",\"next_seq\":2,\"fingerprints\":[\"${fp}\",\"${fp}\"]}") is .Err(_)
     assert MergeSender.try_new("alice", "", 1) is .Err(_)
     assert MergeSender.try_new("alice", "doc-1", 0) is .Err(_)
+}
+
+// ---------- rich text ----------
+
+test "rich text marks spans insert with marks and unset" {
+    let t = RichText.new("a")
+    assert t.append("hello world")
+    assert t.set_mark(0, 5, "bold", "true")
+    assert t.set_mark(6, 5, "link", "https://example.com")
+    assert t.set_mark(6, 5, "bold", "true")
+    assert t.text() == "hello world"
+    assert t.mark_at(0, "bold") is .Some(_)
+    assert t.mark_at(5, "bold") is .None
+    let spans = t.spans()
+    assert spans.len() == 3
+    assert spans[0].text == "hello" && spans[0].attrs.len() == 1
+    assert spans[1].text == " " && spans[1].attrs.len() == 0
+    assert spans[2].text == "world" && spans[2].attrs.len() == 2
+    // Attributes sort by key inside a span.
+    assert spans[2].attrs[0].key == "bold"
+    assert spans[2].attrs[1].key == "link"
+    // Unset is a tombstone winner, not a deletion of the set mark.
+    assert t.unset_mark(0, 5, "bold")
+    assert t.mark_at(0, "bold") is .None
+    assert t.spans()[0].text == "hello "
+    // Insert carrying marks atomically.
+    let u = RichText.new("a")
+    assert u.try_insert_with_marks(0, "hi", [RichAttr { key: "italic", value: "true" }]) is .Ok(_)
+    assert u.text() == "hi"
+    assert u.spans().len() == 1 && u.spans()[0].attrs[0].key == "italic"
+    assert u.append("!")
+    assert u.spans().len() == 2 && u.spans()[1].text == "!"
+    // Conversion to and from plain RGA keeps dots and text.
+    let plain = RgaText.new("a")
+    plain.append("cat")
+    let rich = RichText.from_rga_text(plain)
+    assert rich.text() == "cat"
+    assert rich.set_mark(0, 3, "bold", "true")
+    assert rich.to_rga_text().text() == "cat"
+    rich.append("s")
+    assert rich.text() == "cats"
+}
+
+test "rich text concurrent marks and interleaving converge deterministically" {
+    let a = RichText.new("a")
+    a.append("cat")
+    assert a.set_mark(0, 3, "bold", "true")
+    let b = a.with_replica("b")
+    let c = a.with_replica("c")
+    // Concurrent inserts inside the bold span: RGA interleaving is
+    // deterministic and inserted text does not inherit bold.
+    assert b.insert(1, "X")
+    assert c.insert(1, "Y")
+    // Concurrent conflicting marks on the same character/key.
+    assert b.set_mark(0, 1, "color", "red")
+    assert c.set_mark(0, 1, "color", "blue")
+    let abc = a.merged(b).merged(c)
+    let cba = c.merged(b).merged(a)
+    let bac = b.merged(a.merged(c))
+    assert abc.equals(cba)
+    assert abc.equals(bac)
+    assert abc.canonical_json() == cba.canonical_json()
+    assert abc.merged(abc).equals(abc)
+    assert abc.text() == cba.text()
+    assert abc.len() == 5
+    // Both concurrent inserts present, exactly one color wins, and
+    // the winner is the same on every merge order.
+    assert abc.text().contains("X") && abc.text().contains("Y")
+    let winner = abc.mark_at(0, "color")
+    assert winner is .Some(_)
+    assert cba.mark_at(0, "color") == winner
+    // Inserted characters are unmarked wherever they interleaved.
+    for span in abc.spans() {
+        if span.text.contains("X") || span.text.contains("Y") {
+            for attr in span.attrs {
+                assert attr.key != "bold"
+            }
+        }
+    }
+}
+
+test "rich text concurrent set unset and causal re-set converge" {
+    let a = RichText.new("a")
+    a.append("hi")
+    assert a.set_mark(0, 2, "bold", "true")
+    let b = a.with_replica("b")
+    // Concurrent unset vs re-set with a different value.
+    assert a.unset_mark(0, 2, "bold")
+    assert b.set_mark(0, 2, "bold", "strong")
+    let ab = a.merged(b)
+    let ba = b.merged(a)
+    assert ab.equals(ba)
+    assert ab.mark_at(0, "bold") == ba.mark_at(0, "bold")
+    // A mark minted after seeing the merged state wins causally.
+    let d = ab.with_replica("d")
+    assert d.unset_mark(0, 2, "bold")
+    assert ab.merged(d).mark_at(0, "bold") is .None
+    assert d.merged(ab).mark_at(0, "bold") is .None
+    assert d.set_mark(0, 2, "bold", "true")
+    assert ab.merged(d).mark_at(0, "bold") is .Some(_)
+}
+
+test "rich text json round trip and crafted state rejected" {
+    let t = RichText.new("phone")
+    t.append("halo é")
+    assert t.set_mark(0, 4, "bold", "true")
+    assert t.unset_mark(0, 1, "bold")
+    let back = must_rich(RichText.from_json(t.to_json()))
+    assert back.equals(t)
+    assert back.text() == "halo é"
+    assert back.mark_at(1, "bold") is .Some(_)
+    assert back.mark_at(0, "bold") is .None
+    back.append("!")
+    assert back.merged(t).text() == "halo é!"
+    // Crafted: bad key, control/empty/oversized value, unset with a
+    // value, sentinel mark seq, duplicate mark dot, mark dot
+    // colliding with a character dot, wrong kind.
+    let node = "{\"replica\":\"a\",\"seq\":1,\"parent_replica\":\"\",\"parent_seq\":0,\"value\":\"x\",\"deleted\":false}"
+    let head = "{\"version\":1,\"kind\":\"rich_text\",\"replica\":\"a\",\"seq\":9,\"nodes\":[${node}],\"marks\":["
+    let tail = "]}"
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":2,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"Bold!\",\"value\":\"true\",\"present\":true}${tail}") is .Err(_)
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":2,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"\",\"present\":true}${tail}") is .Err(_)
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":2,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"true\",\"present\":false}${tail}") is .Err(_)
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":18446744073709551614,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"true\",\"present\":true}${tail}") is .Err(_)
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":2,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"true\",\"present\":true},{\"replica\":\"a\",\"seq\":2,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"italic\",\"value\":\"true\",\"present\":true}${tail}") is .Err(_)
+    assert RichText.from_json("${head}{\"replica\":\"a\",\"seq\":1,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"true\",\"present\":true}${tail}") is .Err(_)
+    assert RichText.from_json("{\"version\":1,\"kind\":\"rga_text\",\"replica\":\"a\",\"seq\":0,\"nodes\":[]}") is .Err(_)
+    // 33 distinct keys on one character exceeds the per-char cap.
+    let marks_json = ""
+    let i: u64 = 0
+    loop {
+        if i >= 33 { break }
+        if i > 0 { marks_json = "${marks_json}," }
+        marks_json = "${marks_json}{\"replica\":\"a\",\"seq\":${i + 2},\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"k${i}\",\"value\":\"v\",\"present\":true}"
+        i = i + 1
+    }
+    assert RichText.from_json("${head}${marks_json}${tail}") is .Err(_)
+}
+
+test "rich text mark validation and caps are atomic" {
+    let t = RichText.new("a")
+    t.append("hi")
+    let before = t.canonical_json()
+    assert t.try_set_mark(0, 2, "Bold", "true") is .Err(_)
+    assert t.try_set_mark(0, 2, "bold", "") is .Err(_)
+    assert t.try_set_mark(0, 0, "bold", "true") is .Err(_)
+    assert t.try_set_mark(1, 2, "bold", "true") is .Err(_)
+    assert t.try_set_mark(2, 1, "bold", "true") is .Err(_)
+    assert t.try_insert_with_marks(0, "x", [
+        RichAttr { key: "bold", value: "true" },
+        RichAttr { key: "bold", value: "false" },
+    ]) is .Err(_)
+    assert t.canonical_json() == before
+    // Per-character distinct-key cap: 32 fit, the 33rd fails
+    // atomically, re-marking an existing key still fits.
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        assert t.set_mark(0, 1, "k${i}", "v")
+        i = i + 1
+    }
+    let capped = t.canonical_json()
+    assert t.try_set_mark(0, 1, "k32", "v") is .Err(_)
+    assert t.canonical_json() == capped
+    assert t.set_mark(0, 1, "k0", "w")
+    // The other character is unaffected by the first one's cap.
+    assert t.set_mark(1, 1, "k32", "v")
+}
+
+test "rich text gc compacts marks and stale state cannot resurrect" {
+    let a = RichText.new("a")
+    a.append("hi")
+    assert a.set_mark(0, 2, "bold", "true")
+    let stale_set = a.duplicate()
+    assert a.unset_mark(0, 2, "bold")
+    let stale_unset = a.duplicate()
+    // No acks / empty frontier: nothing compacts.
+    assert a.gc(Frontier.new()) == 0
+    assert a.gc_acknowledged([]) == 0
+    assert a.mark_count() == 4
+    // Frontier dominating only the set marks compacts the losers;
+    // the winning unset tombstones stay.
+    let partial = Frontier.new()
+    assert partial.observe("a", 4)
+    assert a.gc(partial) == 2
+    assert a.mark_count() == 2
+    assert a.mark_at(0, "bold") is .None
+    // Stale set state merging back cannot resurrect bold: the set
+    // dots are pruned by gc_ranges, the unset still wins.
+    assert a.merged(stale_set).mark_at(0, "bold") is .None
+    // Full ack compacts the unset tombstones too; ranges retain
+    // every compacted dot, so both stale states stay pruned.
+    let full = a.frontier()
+    assert a.gc(full) == 2
+    assert a.mark_count() == 0
+    assert a.gc_range_count() > 0
+    assert a.merged(stale_set).mark_at(0, "bold") is .None
+    assert a.merged(stale_unset).mark_at(0, "bold") is .None
+    assert a.merged(stale_set).text() == "hi"
+    // A winning set on a live character is never compacted.
+    let b = RichText.new("b")
+    b.append("x")
+    assert b.set_mark(0, 1, "bold", "true")
+    assert b.gc(b.frontier()) == 0
+    assert b.mark_at(0, "bold") is .Some(_)
+    // Deleted character plus its marks compact together and a
+    // stale pre-delete state cannot resurrect either.
+    let c = RichText.new("c")
+    c.append("ab")
+    assert c.set_mark(1, 1, "bold", "true")
+    let stale_c = c.duplicate()
+    assert c.delete(1)
+    let compacted = c.gc(c.frontier())
+    assert compacted >= 2
+    assert c.text() == "a"
+    assert c.merged(stale_c).text() == "a"
+    assert c.merged(stale_c).mark_count() == 0
+}
+
+test "negative rich text orphan mark frontier empty and gc keeps it" {
+    // Mark whose target character has not arrived: frontier is
+    // empty (fail closed) and GC must not compact the mark away.
+    let orphan = must_rich(RichText.from_json("{\"version\":1,\"kind\":\"rich_text\",\"replica\":\"b\",\"seq\":5,\"nodes\":[],\"marks\":[{\"replica\":\"a\",\"seq\":5,\"target_replica\":\"a\",\"target_seq\":1,\"key\":\"bold\",\"value\":\"true\",\"present\":true}]}"))
+    assert orphan.frontier().is_empty()
+    let claimed = Frontier.new()
+    assert claimed.observe("a", 5)
+    assert orphan.gc(claimed) == 0
+    assert orphan.mark_count() == 1
+    // Once the character arrives, the mark applies.
+    let parent = RichText.new("a")
+    parent.append("x")
+    let joined = orphan.merged(parent)
+    assert joined.text() == "x"
+    assert joined.mark_at(0, "bold") is .Some(_)
+    assert !joined.frontier().is_empty()
+}
+
+test "rich text delta since and since state equal merge" {
+    let a = RichText.new("a")
+    a.append("hello")
+    assert a.set_mark(0, 5, "bold", "true")
+    let b = a.with_replica("b")
+    assert a.unset_mark(0, 5, "bold")
+    a.append("!")
+    // Frontier delta carries the winning unset even when the ack
+    // over-claims it, plus the new character.
+    let overclaimed = Frontier.new()
+    assert overclaimed.observe("a", 15)
+    let via_frontier = b.duplicate()
+    via_frontier.apply_delta(a.delta_since(overclaimed))
+    assert via_frontier.mark_at(0, "bold") is .None
+    assert via_frontier.text() == "hello!"
+    // Exact delta equals full merge, and re-applying is a no-op.
+    let via_state = b.duplicate()
+    let delta = a.delta_since_state(b)
+    via_state.apply_delta(delta)
+    assert via_state.equals(b.merged(a))
+    via_state.apply_delta(delta)
+    assert via_state.equals(b.merged(a))
+    // Delta after GC cannot resurrect compacted marks.
+    let gc_a = a.duplicate()
+    assert gc_a.gc(gc_a.frontier()) > 0
+    let stale = b.duplicate()
+    stale.apply_delta(gc_a.delta_since_state(b))
+    assert stale.mark_at(0, "bold") is .None
+}
+
+test "rich text signed authenticated and sealed merge" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let a = RichText.new("alice")
+    a.append("secret")
+    assert a.set_mark(0, 6, "bold", "true")
+    let signed = must_signed(a.to_signed_json(key, "doc-1"))
+    let back = must_rich(RichText.from_signed_json(key, "alice", "doc-1", signed))
+    assert back.equals(a)
+    assert RichText.from_signed_json(key, "alice", "doc-2", signed) is .Err(_)
+    assert RichText.from_signed_json(key, "bob", "doc-1", signed) is .Err(_)
+    // Cross-type splice: an RGA envelope is not a rich envelope.
+    let plain = RgaText.new("alice")
+    plain.append("secret")
+    let plain_signed = must_signed(plain.to_signed_json(key, "doc-1"))
+    assert RichText.from_signed_json(key, "alice", "doc-1", plain_signed) is .Err(_)
+    // Allowlisted authenticated + sealed merge, replay rejected.
+    let allowlist = alice_bob_allowlist()
+    let alice_seed = fake_ed25519_seed(10)
+    let bob_secret = fake_ed25519_seed(120)
+    let sender = must_sender(MergeSender.try_new("alice", "doc-1", 1))
+    let bob = RichText.new("bob")
+    let window = ReplayWindow.new()
+    let envelope = must_signed(a.to_authenticated_merge_json(allowlist, mut sender, alice_seed, 100))
+    assert bob.merge_authenticated(allowlist, "doc-1", envelope, mut window, 100, 10)
+    assert bob.text() == "secret"
+    assert bob.mark_at(0, "bold") is .Some(_)
+    assert !bob.merge_authenticated(allowlist, "doc-1", envelope, mut window, 100, 10)
+    let sealed = must_signed(a.to_sealed_merge_json(allowlist, mut sender, alice_seed, "bob", fake_ed25519_seed(230), fake_nonce(190), 100))
+    assert !sealed.contains("secret")
+    let bob2 = RichText.new("bob")
+    assert bob2.merge_sealed(allowlist, "bob", bob_secret, "doc-1", sealed, mut window, 100, 10)
+    assert bob2.equals(a)
+    assert !bob2.merge_sealed(allowlist, "bob", bob_secret, "doc-1", sealed, mut window, 100, 10)
 }

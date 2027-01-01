@@ -1,6 +1,6 @@
 # Security Policy
 
-`bloodstack-crdt` (`bloodstack_crdt`) — Conflict-free replicated data types in pure Blood: G-Counter, PN-Counter, LWW-Register, OR-Set, and RGA text, with JSON state exchange.
+`bloodstack-crdt` (`bloodstack_crdt`) — Conflict-free replicated data types in pure Blood: G-Counter, PN-Counter, LWW-Register, OR-Set, RGA text, and rich text, with JSON state exchange.
 
 This package follows the
 [Bloodstack umbrella security policy](https://github.com/0xLulzSec/bloodstack/blob/main/SECURITY.md).
@@ -17,8 +17,8 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
+Report it privately by email to <anonymous@rebirth666.com>, or
+through GitHub private vulnerability reporting for this repository:
 <https://github.com/0xLulzSec/bloodstack-crdt/security/advisories/new>
 
 A useful report includes:
